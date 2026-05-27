@@ -1,0 +1,11 @@
+**/results_**
+**.log
+**.lammpslog
+**.lammpstrj
+**.vtu
+**.pvd
+
+.vscode/*
+scratch/*
+
+**/Manifest.toml

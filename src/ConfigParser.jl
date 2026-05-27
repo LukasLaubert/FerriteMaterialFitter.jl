@@ -1,0 +1,784 @@
+const DEFAULT_MIN_BOUND = 0.0
+const DEFAULT_MAX_BOUND = 9_999_999.0
+
+const CONFIG_KEY_ALIASES = Dict(
+    "method" => ("method", "optimization_method", "optimizer", "optimization method"),
+    "max_iterations" => ("max_iterations", "max_iter", "iterations", "max iterations"),
+    "pop_size" => ("pop_size", "population_size", "swarm_size", "particles", "population", "swarm size", "pop size"),
+    "relative_error" => ("relative_error", "use_relative_error", "relative error"),
+    "save_best_every" => ("save_best_every", "save best every", "snapshot_every"),
+    "save_best_mode" => ("save_best_mode", "save best mode", "snapshot_mode"),
+    "save_plots" => ("save_plots", "plots", "save plots"),
+    "save_input_plots" => ("save_input_plots", "input_plots", "save input plots"),
+    "save_csv" => ("save_csv", "csv", "save csv"),
+    "save_vtk" => ("save_vtk", "vtk", "save vtk"),
+    "include_targets_in_csv" => ("include_targets_in_csv", "csv_targets"),
+    "include_inputs_in_csv" => ("include_inputs_in_csv", "csv_inputs"),
+    "include_mismatch_in_csv" => ("include_mismatch_in_csv", "csv_mismatch"),
+    "vtk_mode" => ("vtk_mode", "vtk mode"),
+    "preview_plot_every" => ("preview_plot_every", "plot_preview_every", "preview every"),
+    "num_simsteps" => ("num_simsteps", "num_steps", "simulation_steps", "number of simulation steps"),
+    "start_timestep" => ("start_timestep", "initial_timestep", "initial_dt", "start timestep"),
+    "max_timestep" => ("max_timestep", "maximum_timestep", "max_dt", "max timestep"),
+    "min_timestep" => ("min_timestep", "minimum_timestep", "min_dt", "min timestep"),
+    "max_halvings" => ("max_halvings", "max_substep_halvings", "max dt halvings"),
+    "timestep_increase_factor" => ("timestep_increase_factor", "dt_increase_factor", "timestep growth factor"),
+    "newton_max_iters" => ("newton_max_iters", "newton_iterations", "newton max iterations"),
+    "newton_tol" => ("newton_tol", "newton_tolerance", "newton tolerance"),
+    "error_factor" => ("error_factor", "value_error_factor", "global_error_factor"),
+    "slope_error_factor" => ("slope_error_factor", "lambda", "global_slope_error_factor"),
+    "dimensions" => ("dimensions", "size", "specimen_dimensions"),
+    "num_elements" => ("num_elements", "nels", "elements", "mesh_elements"),
+    "interpolation_order" => ("interpolation_order", "element_order", "order"),
+    "element_type" => ("element_type", "element type", "cell_type", "cell type", "element_family", "element family", "mesh_type", "mesh type"),
+    "penalty_value" => ("penalty_value", "penalty", "penalty_error"),
+    "adaptive_timestep" => ("adaptive_timestep", "adaptive_stepping", "adaptive"),
+    "allow_lateral_contraction" => ("allow_lateral_contraction", "lateral_contraction", "free_lateral", "allow lateral contraction"),
+    "allow_lateral_contraction_x" => ("allow_lateral_contraction_x", "lateral_contraction_x", "free_lateral_x"),
+    "allow_lateral_contraction_y" => ("allow_lateral_contraction_y", "lateral_contraction_y", "free_lateral_y"),
+    "allow_lateral_contraction_z" => ("allow_lateral_contraction_z", "lateral_contraction_z", "free_lateral_z"),
+    "boundary_handling" => ("boundary_handling", "boundary handling", "bc_mode", "boundary mode", "boundary_mode"),
+    "plane_stress" => ("plane_stress", "plane stress"),
+    "plane_strain" => ("plane_strain", "plane strain"),
+)
+
+const PARAMETER_HEADER_ALIASES = Dict(
+    "id" => ("id",),
+    "parameter" => ("parameters", "parameter", "params", "param"),
+    "min" => ("lower bound", "min", "min bound", "lower val", "lower value"),
+    "start" => ("initial value", "init", "initial", "start", "start val", "start value"),
+    "max" => ("upper bound", "max", "max bound", "upper val", "upper value"),
+    "type" => ("type", "mode"),
+    "formula" => ("formula", "calculation", "calc"),
+    "notes" => ("notes", "note"),
+)
+
+const MATERIAL_MODEL_REGISTRY = Dict(
+    "vevpzhaoad" => Dict(
+        "display_name" => "VEVP_Zhao_AD",
+        "known_parameters" => Set([
+            "muE", "kappa", "muVe", "muVN", "tauHat1", "tauHatN",
+            "m1", "mN", "taucut1", "taucutN", "muV",
+        ]),
+        "builder" => params -> VEVPZhaoAD(
+            params["muE"], params["kappa"], 6, 0.0, 0.0,
+            params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
+            params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"],
+        ),
+    ),
+    "vepddetrez" => Dict(
+        "display_name" => "VEPD_Detrez_AD",
+        "known_parameters" => Set([
+            "E", "nu", "R0", "Q", "b", "alpha", "beta", "N_ab", "mu_ab",
+            "G1", "tau1", "G2", "tau2", "G3", "tau3", "G4", "tau4",
+            "G5", "tau5", "G6", "tau6", "G7", "tau7", "G8", "tau8",
+            "G9", "tau9", "G10", "tau10", "G11", "tau11", "G12", "tau12",
+            "G13", "tau13", "G14", "tau14", "G15", "tau15", "G16", "tau16",
+            "G17", "tau17", "G18", "tau18", "G19", "tau19", "G20", "tau20",
+        ]),
+        "builder" => params -> begin
+            G_vec = Float64[]
+            τ_vec = Float64[]
+            # Extract all pairs dynamically from what was provided in params
+            for i in 1:20
+                G_key, tau_key = "G$i", "tau$i"
+                if haskey(params, G_key) && haskey(params, tau_key)
+                    push!(G_vec, params[G_key])
+                    push!(τ_vec, params[tau_key])
+                end
+            end
+            isempty(G_vec) && error("VEPD_Detrez_AD requires at least one complete Maxwell branch (e.g., G1 and tau1)")
+            VEPDDetrez(
+                E=params["E"],
+                ν=params["nu"],
+                R0=params["R0"],
+                Q=params["Q"],
+                b=params["b"],
+                α=params["alpha"],
+                β=params["beta"],
+                n_ab=params["N_ab"],
+                μ_ab=params["mu_ab"],
+                G=G_vec,
+                τ=τ_vec,
+            )
+        end,
+    ),
+    "hooke" => Dict(
+        "display_name" => "Hooke",
+        "known_parameters" => Set(["E", "nu"]),
+        "builder" => params -> begin
+            is_2d = get(params, "is_2d", 0.0) > 0.5
+            is_ps = get(params, "is_plane_stress", 1.0) > 0.5
+            if is_2d
+                Hooke2D(params["E"], params["nu"]; plane_stress=is_ps)
+            else
+                Hooke(params["E"], params["nu"])
+            end
+        end,
+    ),
+    "neohooke" => Dict(
+        "display_name" => "NeoHooke",
+        "known_parameters" => Set(["E", "nu"]),
+        "builder" => params -> NeoHooke(params["E"], params["nu"]),
+    ),
+    "vevpmustafaad" => Dict(
+        "display_name" => "VEVP_Mustafa_AD",
+        "known_parameters" => Set([
+            "order", "KK_inf", "GG_inf", "alpha", "nu_p", "eta", "p_exp",
+            "sigmac0", "hc1", "hc2", "hcexp", "sigmat0", "ht1", "ht2", "htexp",
+            "hb0", "hb1", "hb2", "KK1", "k1", "GG1", "g1", "KK2", "k2", "GG2", "g2",
+            "KK3", "k3", "GG3", "g3", "KK4", "k4", "GG4", "g4", "KK5", "k5", "GG5", "g5",
+            "KK6", "k6", "GG6", "g6", "KK7", "k7", "GG7", "g7", "KK8", "k8", "GG8", "g8",
+        ]),
+        "builder" => params -> VEVPMustafaAD(
+            Int(round(params["order"])),
+            params["KK_inf"], params["GG_inf"], params["alpha"], params["nu_p"], params["eta"], params["p_exp"],
+            params["sigmac0"], params["hc1"], params["hc2"], params["hcexp"],
+            params["sigmat0"], params["ht1"], params["ht2"], params["htexp"],
+            params["hb0"], params["hb1"], params["hb2"],
+            [params["KK$(i)"] for i in 1:8],
+            [params["k$(i)"] for i in 1:8],
+            [params["GG$(i)"] for i in 1:8],
+            [params["g$(i)"] for i in 1:8],
+        ),
+    ),
+)
+
+normalize_text(x) = replace(lowercase(strip(string(x))), r"[^a-z0-9]+" => "")
+is_blank_cell(x) = ismissing(x) || (x isa AbstractString && isempty(strip(x)))
+
+function parse_bool_like(x)
+    x isa Bool && return x
+    x isa Number && return x != 0
+    s = normalize_text(x)
+    s in ("1", "true", "yes", "y", "on") && return true
+    s in ("0", "false", "no", "n", "off", "") && return false
+    error("Cannot parse boolean value from `$x`.")
+end
+
+function parse_float_like(x)
+    x isa Number && return Float64(x)
+    s = strip(string(x))
+    isempty(s) && error("Cannot parse empty numeric value.")
+    s = replace(s, "," => ".")
+    return parse(Float64, s)
+end
+
+function parse_optional_float(x, default=nothing)
+    is_blank_cell(x) && return default
+    return parse_float_like(x)
+end
+
+function parse_dimensions_value(x; integers::Bool=false)
+    if x isa AbstractVector
+        vals = integers ? Int.(round.(Int, x)) : Float64.(x)
+        return length(vals) == 2 ? (integers ? [vals[1], vals[2], 0] : [vals[1], vals[2], 0.0]) : vals
+    end
+    str_val = replace(strip(string(x)), "," => ".")
+    parts = split(str_val, "x")
+    vals = [parse(Float64, strip(p)) for p in parts]
+    if length(vals) == 2
+        push!(vals, 0.0) # default to dropping Z
+    elseif length(vals) != 3
+        error("Expected dimensions/num_elements in `a x b x c` or `a x b` format, got `$x`.")
+    end
+    if integers
+        if any(v -> !isapprox(v, round(v); atol=1e-9), vals)
+            error("num_elements must contain integers, got `$x`.")
+        end
+        return Int.(round.(vals))
+    end
+    return vals
+end
+
+const HYPERCUBE_ELEMENT_ALIASES = Set((
+    "hypercube", "box", "cartesian", "structured",
+    "quadhex", "quadhexa", "quadhexahedral", "quadrilateralhexahedron",
+    "quadrilateralhexahedral", "quadrilateralhex", "quadrilateralhexa",
+    "quadrilateral", "quadrilateral4", "quad", "quad4", "q4",
+    "hexahedron", "hexahedral", "hex", "hex8", "h8",
+))
+
+const SIMPLEX_ELEMENT_ALIASES = Set((
+    "simplex", "simplicial",
+    "tritet", "tritetra", "tritetrahedral", "triangletetrahedron",
+    "triangletetrahedral", "triangulartetrahedral", "triangulartet",
+    "triangle", "triangular", "riangular", "tri", "tri3", "t3",
+    "tetrahedron", "tetrahedral", "tet", "tet4", "t4",
+))
+
+function parse_element_type_value(x)
+    norm = normalize_text(x)
+    norm in HYPERCUBE_ELEMENT_ALIASES && return "hypercube"
+    norm in SIMPLEX_ELEMENT_ALIASES && return "simplex"
+    error("element_type must indicate the Quad/Hex family (`hypercube`, `quad`, `hex`, `hexahedral`, ...) or the Tri/Tet family (`simplex`, `tri`, `triangle`, `tet`, `tetrahedral`, ...), got `$x`.")
+end
+
+function concrete_element_type_name(element_type, is_2d::Bool)
+    family = parse_element_type_value(element_type)
+    if family == "simplex"
+        return is_2d ? "Triangle" : "Tetrahedron"
+    end
+    return is_2d ? "Quadrilateral" : "Hexahedron"
+end
+
+function lookup_alias(name::AbstractString, alias_map::Dict{String,<:Tuple})
+    norm = normalize_text(name)
+    for (canonical, aliases) in alias_map
+        for alias in aliases
+            if norm == normalize_text(alias)
+                return canonical
+            end
+        end
+    end
+    return nothing
+end
+
+function material_registry_key(sheetname::String)
+    norm = normalize_text(replace(sheetname, ".jl" => ""))
+    for key in keys(MATERIAL_MODEL_REGISTRY)
+        if norm == key || norm == normalize_text(get(MATERIAL_MODEL_REGISTRY[key], "display_name", key))
+            return key
+        end
+    end
+    return nothing
+end
+
+function supported_material_sheets(sheetnames::Vector{String})
+    matches = Tuple{String,String}[]
+    for sheet in sheetnames
+        startswith(sheet, "_") && continue
+        key = material_registry_key(sheet)
+        isnothing(key) || push!(matches, (sheet, key))
+    end
+    return matches
+end
+
+function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, value)
+    opt = config["Optimization"]
+    out = config["Output"]
+    model = config["Model"]
+    geom = model["Geometry"]
+    runtime = config["Runtime"]
+
+    if canonical == "method"
+        opt["method"] = string(value)
+    elseif canonical == "max_iterations"
+        opt["max_iter"] = Int(round(parse_float_like(value)))
+    elseif canonical == "pop_size"
+        opt["pop_size"] = Int(round(parse_float_like(value)))
+    elseif canonical == "relative_error"
+        opt["relative_error"] = parse_bool_like(value)
+    elseif canonical == "save_best_every"
+        opt["save_best_every"] = Int(round(parse_float_like(value)))
+    elseif canonical == "save_best_mode"
+        opt["save_best_mode"] = string(value)
+    elseif canonical == "save_plots"
+        out["save_plots"] = parse_bool_like(value)
+    elseif canonical == "save_input_plots"
+        out["save_input_plots"] = parse_bool_like(value)
+    elseif canonical == "save_csv"
+        out["save_csv"] = parse_bool_like(value)
+    elseif canonical == "save_vtk"
+        out["save_vtk"] = parse_bool_like(value)
+    elseif canonical == "include_targets_in_csv"
+        out["include_targets_in_csv"] = parse_bool_like(value)
+    elseif canonical == "include_inputs_in_csv"
+        out["include_inputs_in_csv"] = parse_bool_like(value)
+    elseif canonical == "include_mismatch_in_csv"
+        out["include_mismatch_in_csv"] = parse_bool_like(value)
+    elseif canonical == "vtk_mode"
+        out["vtk_mode"] = string(value)
+    elseif canonical == "preview_plot_every"
+        out["preview_plot_every"] = Int(round(parse_float_like(value)))
+    elseif canonical == "num_simsteps"
+        runtime["num_simsteps"] = Int(round(parse_float_like(value)))
+    elseif canonical == "start_timestep"
+        runtime["start_timestep"] = parse_optional_float(value)
+    elseif canonical == "max_timestep"
+        runtime["max_timestep"] = parse_optional_float(value)
+    elseif canonical == "min_timestep"
+        runtime["min_timestep"] = parse_float_like(value)
+    elseif canonical == "max_halvings"
+        runtime["max_halvings"] = Int(round(parse_float_like(value)))
+    elseif canonical == "timestep_increase_factor"
+        runtime["timestep_increase_factor"] = parse_float_like(value)
+    elseif canonical == "newton_max_iters"
+        runtime["newton_max_iters"] = Int(round(parse_float_like(value)))
+    elseif canonical == "newton_tol"
+        runtime["newton_tol"] = parse_float_like(value)
+    elseif canonical == "error_factor"
+        runtime["error_factor"] = parse_float_like(value)
+    elseif canonical == "slope_error_factor"
+        runtime["slope_error_factor"] = parse_float_like(value)
+    elseif canonical == "dimensions"
+        geom["dimensions"] = parse_dimensions_value(value)
+    elseif canonical == "num_elements"
+        geom["nels"] = parse_dimensions_value(value; integers=true)
+    elseif canonical == "interpolation_order"
+        geom["interpolation_order"] = Int(round(parse_float_like(value)))
+    elseif canonical == "element_type"
+        geom["element_type"] = parse_element_type_value(value)
+    elseif canonical == "penalty_value"
+        runtime["penalty_value"] = parse_float_like(value)
+    elseif canonical == "adaptive_timestep"
+        runtime["adaptive_timestep"] = parse_bool_like(value)
+    elseif canonical == "allow_lateral_contraction"
+        val = parse_bool_like(value)
+        runtime["allow_lateral_contraction_x"] = val
+        runtime["allow_lateral_contraction_y"] = val
+        runtime["allow_lateral_contraction_z"] = val
+    elseif canonical == "plane_stress"
+        val = parse_bool_like(value)
+        runtime["is_plane_stress"] = val
+        runtime["is_plane_strain"] = !val
+    elseif canonical == "plane_strain"
+        val = parse_bool_like(value)
+        runtime["is_plane_stress"] = !val
+        runtime["is_plane_strain"] = val
+    elseif canonical == "allow_lateral_contraction_x"
+        runtime["allow_lateral_contraction_x"] = parse_bool_like(value)
+    elseif canonical == "allow_lateral_contraction_y"
+        runtime["allow_lateral_contraction_y"] = parse_bool_like(value)
+    elseif canonical == "allow_lateral_contraction_z"
+        runtime["allow_lateral_contraction_z"] = parse_bool_like(value)
+    elseif canonical == "boundary_handling"
+        runtime["boundary_handling"] = parse_boundary_handling(value)
+    else
+        error("Unsupported workbook config key `$canonical`.")
+    end
+end
+
+function parse_boundary_handling(value)
+    norm = normalize_text(string(value))
+    if norm in ("minimalanchor", "minimal", "anchor", "anchors", "minimalanchors", "pointwise", "point", "points", "pointanchor", "pointanchors", "nodal", "node", "nodes")
+        return "minimal_anchor"
+    elseif norm in ("fullclamp", "fullclump", "full", "legacy", "clamp", "clamped", "face", "faces", "fullface", "fullfaces", "faceclamp", "faceclamped", "fullside", "fullsides")
+        return "full_clamp"
+    end
+    error("Unsupported boundary_handling `$(value)`. Use `minimal_anchor` or `full_clamp`.")
+end
+
+function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String)
+    dims = get(geom, "dimensions", [1.0, 1.0, 1.0])
+    nels = get(geom, "nels", [1, 1, 1])
+
+    dim_zeros = findall(x -> isapprox(x, 0.0; atol=1e-12), dims)
+    nel_zeros = findall(x -> x == 0, nels)
+
+    if length(dim_zeros) > 1 || length(nel_zeros) > 1
+        error("Geometry in `$source_name` specifies multiple missing axes. Only one axis can be dropped for 2D.")
+    end
+
+    dropped_axis = -1
+    trigger_param = ""
+
+    if length(dim_zeros) == 1
+        dropped_axis = dim_zeros[1]
+        trigger_param = "dimensions"
+    elseif length(nel_zeros) == 1
+        dropped_axis = nel_zeros[1]
+        trigger_param = "num_elements"
+    end
+
+    if dropped_axis > 0
+        axes_names = ["X", "Y", "Z"]
+        kept = setdiff([1, 2, 3], [dropped_axis])
+        geom["is_2d"] = true
+        geom["dropped_axis"] = dropped_axis
+        geom["kept_axes"] = kept
+
+        # We promote the 0 to a 1 in nels/dims so that 3D-style scaling stays well-defined;
+        # the is_2d=true flag makes build_fe_setup choose the configured 2D element.
+        dims[dropped_axis] = 1.0
+        nels[dropped_axis] = 1
+
+        @info "Real 2D Mode activated for `$source_name` (triggered by $trigger_param). Dropped axis: $(axes_names[dropped_axis]). Kept axes: $(axes_names[kept[1]]), $(axes_names[kept[2]])."
+    elseif !get(geom, "is_2d", false)
+        # Only reset to 3D if it wasn't already marked as 2D by a previous pass
+        geom["is_2d"] = false
+        geom["dropped_axis"] = -1
+        geom["kept_axes"] = [1, 2, 3]
+    end
+end
+
+function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
+    if !XLSX.hassheet(xf, "config")
+        return
+    end
+    data = xf["config"][:]
+    size(data, 2) < 2 && return
+    unknown = String[]
+    seen_keys = Set{String}()
+    for row in axes(data, 1)
+        key_cell = data[row, 1]
+        val_cell = data[row, 2]
+        if is_blank_cell(key_cell)
+            continue
+        end
+        canonical = lookup_alias(string(key_cell), CONFIG_KEY_ALIASES)
+        if isnothing(canonical)
+            push!(unknown, "config!A$row=`$(key_cell)`")
+            continue
+        end
+        if is_blank_cell(val_cell)
+            continue
+        end
+        # Duplicate-key detection
+        if canonical in seen_keys
+            msg = "CRITICAL WARNING config sheet row=$row: setting `$(string(key_cell))` (`$canonical`) is defined MORE THAN ONCE. The LATTER value (`$(string(val_cell))`) will be used and the earlier one is silently overwritten!"
+            @warn msg
+            push!(unknown, msg)
+        end
+        push!(seen_keys, canonical)
+        try
+            apply_workbook_setting!(config, canonical, val_cell)
+        catch err
+            error("Failed to parse config parameter `$(key_cell)` in config row $row: $err")
+        end
+    end
+    config["_unknown_config_keys"] = unknown
+    analyze_2d_geometry!(config["Model"]["Geometry"], "Global Config")
+
+    # Validate optimization method
+    known_methods = Set(["ParticleSwarm", "NelderMead", "BlackBoxOptim", "Fminbox"])
+    method = config["Optimization"]["method"]
+    if !(method in known_methods)
+        error("Unknown optimization method `$method`. Known methods: $(join(sort(collect(known_methods)), ", ")).")
+    end
+
+    # Info about potentially irrelevant method-specific parameters
+    method_params = Dict(
+        "ParticleSwarm" => Set(["pop_size"]),
+        "BlackBoxOptim" => Set(["pop_size"]),
+        "NelderMead" => Set([]),
+        "Fminbox" => Set([]),
+    )
+    all_method_params = Set(["pop_size"])
+    relevant_params = get(method_params, method, Set())
+    for param in all_method_params
+        if param ∉ relevant_params && haskey(config["Optimization"], param)
+            @info "Parameter '$param' is not used by optimization method '$method' and will be ignored."
+        end
+    end
+end
+
+function parameter_header_map(data)
+    mapping = Dict{String,Int}()
+    named_sets = Dict{String,Int}()
+    header_row = nothing
+    has_formula_col = false
+    for row in axes(data, 1)
+        local_map = Dict{String,Int}()
+        local_named = Dict{String,Int}()
+        for col in axes(data, 2)
+            cell_val = data[row, col]
+            is_blank_cell(cell_val) && continue
+            header_str = string(cell_val)
+            canonical = lookup_alias(header_str, PARAMETER_HEADER_ALIASES)
+            if !isnothing(canonical)
+                local_map[canonical] = col
+                if canonical == "formula"
+                    has_formula_col = true
+                end
+            else
+                # If it's not a standard alias, treat it as a potential named set
+                local_named[header_str] = col
+            end
+        end
+        if haskey(local_map, "parameter")
+            header_row = row
+            mapping = local_map
+            named_sets = local_named
+            break
+        end
+    end
+    isnothing(header_row) && error("Could not find parameter header row in material sheet.")
+    if !has_formula_col && !haskey(mapping, "formula")
+        @info "Note: No 'formula' column found in material sheet. 'set by' parameters will require explicit formulas or will error."
+    end
+    return header_row, mapping, named_sets
+end
+
+function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, registry_key::String)
+    data = xf[sheetname][:]
+    header_row, header_map, named_set_cols = parameter_header_map(data)
+    params = Dict{String,Any}()
+    # To track all unique set names across the sheet
+    available_named_sets = collect(keys(named_set_cols))
+    config["_available_named_sets"] = available_named_sets
+    unnecessary = String[]
+    known_params = MATERIAL_MODEL_REGISTRY[registry_key]["known_parameters"]
+    next_id = 1
+
+    # Two-pass parsing: first collect all formulas, then determine unnecessary params
+    # Pass 1: collect all row data and formulas
+    all_rows = Vector{Dict{String,Any}}()
+    all_formulas = Dict{String,String}()
+
+    for row in (header_row+1):lastindex(data, 1)
+        param_cell = get(header_map, "parameter", 0) == 0 ? missing : data[row, header_map["parameter"]]
+        is_blank_cell(param_cell) && continue
+
+        name = strip(string(param_cell))
+        row_type = haskey(header_map, "type") && !is_blank_cell(data[row, header_map["type"]]) ? lowercase(strip(string(data[row, header_map["type"]]))) : "default"
+        if !(row_type in ("default", "fixed", "set by"))
+            row_type = "default"
+        end
+
+        lower = haskey(header_map, "min") ? parse_optional_float(data[row, header_map["min"]], DEFAULT_MIN_BOUND) : DEFAULT_MIN_BOUND
+        upper = haskey(header_map, "max") ? parse_optional_float(data[row, header_map["max"]], DEFAULT_MAX_BOUND) : DEFAULT_MAX_BOUND
+        used_default_lower = !haskey(header_map, "min") || is_blank_cell(data[row, header_map["min"]])
+        used_default_upper = !haskey(header_map, "max") || is_blank_cell(data[row, header_map["max"]])
+        start = if haskey(header_map, "start") && !is_blank_cell(data[row, header_map["start"]])
+            parse_float_like(data[row, header_map["start"]])
+        else
+            (lower + upper) / 2
+        end
+        used_default_start = !haskey(header_map, "start") || is_blank_cell(data[row, header_map["start"]])
+        formula = haskey(header_map, "formula") && !is_blank_cell(data[row, header_map["formula"]]) ? strip(string(data[row, header_map["formula"]])) : ""
+        notes = haskey(header_map, "notes") && !is_blank_cell(data[row, header_map["notes"]]) ? string(data[row, header_map["notes"]]) : ""
+        row_id = haskey(header_map, "id") && !is_blank_cell(data[row, header_map["id"]]) ? Int(round(parse_float_like(data[row, header_map["id"]]))) : next_id
+        next_id = max(next_id + 1, row_id + 1)
+
+        row_type == "set by" && isempty(formula) && error("Parameter `$name` is marked as `set by` but has no formula.")
+
+        # Log when defaults are used (only for parameters being optimized)
+        if row_type == "default"
+            if used_default_lower
+                @info "Parameter `$name`: no lower bound given, using default $DEFAULT_MIN_BOUND"
+            end
+            if used_default_upper
+                @info "Parameter `$name`: no upper bound given, using default $DEFAULT_MAX_BOUND"
+            end
+            if used_default_start
+                @info "Parameter `$name`: no initial value given, using average of bounds = $start"
+            end
+        end
+
+        active = row_type == "default"
+        
+        # Pull values for all discovered named sets
+        sets = Dict{String,Float64}()
+        for (set_name, set_col) in named_set_cols
+            val = parse_optional_float(data[row, set_col], NaN)
+            if isfinite(val)
+                sets[set_name] = val
+            end
+        end
+
+        params[name] = Dict(
+            "id" => row_id,
+            "start" => Float64(start),
+            "min" => Float64(lower),
+            "max" => Float64(upper),
+            "active" => active,
+            "type" => row_type,
+            "notes" => notes,
+            "sets" => sets,
+        )
+        if row_type == "set by"
+            all_formulas[name] = formula
+        end
+        push!(all_rows, Dict(
+            "name" => name,
+            "id" => row_id,
+            "type" => row_type,
+            "formula" => formula,
+            "notes" => notes,
+        ))
+    end
+
+    # Pass 2: determine unnecessary parameters
+    # A parameter is unnecessary if:
+    # 1. It is NOT in the material model's known_parameters, AND
+    # 2. It is NOT used in ANY formula (as a referenced parameter), AND
+    # 3. It is NOT itself a "set by" parameter (those are always intentional)
+    unnecessary = String[]
+    all_formula_text = join(values(all_formulas), " ")
+    for row_data in all_rows
+        name = row_data["name"]
+        if !(name in known_params) && row_data["type"] != "set by"
+            # Check if this parameter name appears in any formula
+            used_in_formula = occursin(Regex("\\b" * name * "\\b"), all_formula_text)
+            if !used_in_formula
+                push!(unnecessary, name)
+            end
+        end
+    end
+
+    config["Parameters"] = params
+    config["Formulas"] = all_formulas
+    config["_parameter_rows"] = all_rows
+    config["_unnecessary_parameter_names"] = unnecessary
+    config["_material_model_name"] = sheetname
+    config["_material_registry_key"] = registry_key
+    config["_material_builder"] = MATERIAL_MODEL_REGISTRY[registry_key]["builder"]
+    config["_material_known_parameters"] = known_params
+end
+
+function default_workbook_config(filepath::String)
+    return Dict{String,Any}(
+        "_config_path" => abspath(filepath),
+        "_config_format" => "xlsx",
+        "Optimization" => Dict{String,Any}(
+            "method" => "ParticleSwarm",
+            "max_iter" => 20,
+            "pop_size" => 16,
+            "relative_error" => false,
+        ),
+        "Output" => Dict{String,Any}(
+            "save_plots" => true,
+            "save_input_plots" => true,
+            "save_csv" => true,
+            "save_vtk" => true,
+            "include_targets_in_csv" => true,
+            "include_inputs_in_csv" => true,
+            "include_mismatch_in_csv" => true,
+            "vtk_mode" => "full",
+            "preview_plot_every" => 0,
+        ),
+        "Model" => Dict{String,Any}(
+            "Geometry" => Dict{String,Any}(
+                "type" => "Hexahedron",
+                "nels" => [1, 1, 1],
+                "dimensions" => [1.0, 1.0, 1.0],
+                "interpolation_order" => 1,
+                "element_type" => "hypercube",
+            ),
+        ),
+        "Runtime" => Dict{String,Any}(
+            "num_simsteps" => 12,
+            "start_timestep" => nothing,
+            "max_timestep" => nothing,
+            "min_timestep" => 1e-6,
+            "max_halvings" => 12,
+            "timestep_increase_factor" => 1.1,
+            "newton_max_iters" => 25,
+            "newton_tol" => 1e-6,
+            "error_factor" => 1.0,
+            "slope_error_factor" => 0.0,
+            "penalty_value" => 1e9,
+            "adaptive_timestep" => true,
+            "allow_lateral_contraction" => true,
+            "boundary_handling" => "minimal_anchor",
+        ),
+        "Experiments" => Dict{String,Any}(),
+    )
+end
+
+function load_workbook_config(filepath::String)
+    xf = XLSX.readxlsx(filepath)
+    config = default_workbook_config(filepath)
+    parse_config_sheet!(config, xf)
+
+    material_matches = supported_material_sheets(collect(XLSX.sheetnames(xf)))
+    isempty(material_matches) && error("No supported material-model sheet found in workbook `$filepath`.")
+    length(material_matches) > 1 && error("Multiple material-model sheets found: $(first.(material_matches)). Prefix unused sheets with `_` so they are ignored.")
+    parse_material_sheet!(config, xf, material_matches[1][1], material_matches[1][2])
+
+    _compile_formulas!(config)
+    return config
+end
+
+function load_config(filepath::String)
+    if endswith(lowercase(filepath), ".xlsx")
+        return load_workbook_config(filepath)
+    end
+
+    config = TOML.parsefile(filepath)
+    config["_config_path"] = abspath(filepath)
+    config["_config_format"] = "toml"
+    analyze_2d_geometry!(get(get(config, "Model", Dict()), "Geometry", Dict{String,Any}()), "Global Config")
+    if haskey(config, "Formulas")
+        _compile_formulas!(config)
+    end
+    return config
+end
+
+function _compile_formulas!(config::Dict)
+    compiled = Dict{String,Function}()
+    params = get(config, "Parameters", Dict())
+    formulas = get(config, "Formulas", Dict())
+    for (target, formula_str) in formulas
+        expr_str = formula_str
+        for key in keys(params)
+            expr_str = replace(expr_str, Regex("\\b" * key * "\\b") => "d[\"$key\"]")
+        end
+        try
+            func_expr = Meta.parse("d -> " * expr_str)
+            compiled[target] = eval(func_expr)
+        catch e
+            @warn "Failed to compile formula for $target. Error: $e"
+        end
+    end
+    config["_compiled_formulas"] = compiled
+end
+
+function get_optimization_bounds(config::Dict)
+    params = config["Parameters"]
+    names = String[]
+    x0 = Float64[]
+    lower = Float64[]
+    upper = Float64[]
+
+    param_rows = get(config, "_parameter_rows", Vector{Dict{String,Any}}())
+    if !isempty(param_rows)
+        for row in param_rows
+            name = row["name"]
+            props = get(params, name, Dict())
+            if get(props, "active", false) == true
+                push!(names, name)
+                push!(x0, Float64(get(props, "start", 0.0)))
+                push!(lower, Float64(get(props, "min", DEFAULT_MIN_BOUND)))
+                push!(upper, Float64(get(props, "max", DEFAULT_MAX_BOUND)))
+            end
+        end
+    else
+        for (name, props) in params
+            if get(props, "active", false) == true
+                push!(names, name)
+                push!(x0, Float64(props["start"]))
+                push!(lower, Float64(get(props, "min", DEFAULT_MIN_BOUND)))
+                push!(upper, Float64(get(props, "max", DEFAULT_MAX_BOUND)))
+            end
+        end
+    end
+
+    return names, x0, lower, upper
+end
+
+function apply_formulas!(full_params::Dict{String,Float64}, config::Dict)
+    # Determine the strict order of formulas from top-down Excel rows
+    param_rows = get(config, "_parameter_rows", Vector{Dict{String,Any}}())
+    ordered_targets = [r["name"] for r in param_rows if r["type"] == "set by"]
+    targets_to_evaluate = isempty(ordered_targets) ? collect(keys(get(config, "Formulas", Dict()))) : ordered_targets
+
+    if haskey(config, "_compiled_formulas")
+        for target in targets_to_evaluate
+            if haskey(config["_compiled_formulas"], target)
+                func = config["_compiled_formulas"][target]
+                try
+                    full_params[target] = Float64(Base.invokelatest(func, full_params))
+                catch e
+                    @warn "Failed to execute compiled formula for $target. Error: $e"
+                end
+            end
+        end
+    elseif haskey(config, "Formulas")
+        for target in targets_to_evaluate
+            haskey(config["Formulas"], target) || continue
+            formula_str = config["Formulas"][target]
+            expr_str = formula_str
+            for (key, val) in full_params
+                expr_str = replace(expr_str, Regex("\\b" * key * "\\b") => string(val))
+            end
+            try
+                val = eval(Meta.parse(expr_str))
+                full_params[target] = Float64(val)
+            catch e
+                @warn "Failed to parse formula: $formula_str for target $target. Error: $e"
+            end
+        end
+    end
+end

@@ -1,0 +1,493 @@
+# SimulationRunner.jl
+# Interface for running FE simulations with Ferrite.jl dynamically based on config
+
+using Ferrite
+using Tensors
+using LinearAlgebra
+
+function solve_newton_increment(K, r)
+    try
+        return K \ r
+    catch err
+        if err isa LinearAlgebra.SingularException
+            K_reg = copy(K)
+            # Relative regularization: 10 orders of magnitude smaller than max diagonal, with a floor
+            reg = 1e-10 * max(1.0, maximum(abs, diag(K))) + 1e-10
+            for i in axes(K_reg, 1)
+                K_reg[i, i] += reg
+            end
+            return K_reg \ r
+        end
+        rethrow(err)
+    end
+end
+
+function tensor_component_value(tensor, direction::String)
+    dir = lowercase(direction)
+    dir == "x" && return tensor[1]
+    dir == "y" && return tensor[2]
+    dir == "z" && return tensor[3]
+    dir == "xx" && return tensor[1, 1]
+    dir == "yy" && return tensor[2, 2]
+    dir == "zz" && return tensor[3, 3]
+    dir in ("xy", "yx") && return tensor[1, 2]
+    dir in ("xz", "zx") && return tensor[1, 3]
+    dir in ("yz", "zy") && return tensor[2, 3]
+    error("Unsupported tensor direction `$direction`.")
+end
+
+function input_value_at(exp_conf::Dict, t::Float64)
+    spec = exp_conf["_input_spec"]
+    return only(interpolate_series(Float64.(exp_conf["raw_time_points"]), Float64.(spec["values"]), [t]))
+end
+
+function build_simulation_schedule(exp_conf::Dict)
+    total_time = Float64(exp_conf["total_time"])
+    first_step = Float64(exp_conf["first_time_step"])
+    runtime = get(exp_conf, "Runtime", Dict{String,Any}())
+    num_simsteps = max(1, Int(get(runtime, "num_simsteps", 10)))
+    default_dt = total_time / num_simsteps
+    start_dt = something(get(runtime, "start_timestep", nothing), default_dt)
+    max_dt = something(get(runtime, "max_timestep", nothing), default_dt)
+    min_dt = get(runtime, "min_timestep", min(default_dt, first_step) / 1024)
+    growth = get(runtime, "timestep_increase_factor", 1.1)
+    max_halvings = Int(get(runtime, "max_halvings", 12))
+    return Dict(
+        "first_step" => first_step,
+        "total_time" => total_time,
+        "start_dt" => start_dt,
+        "max_dt" => max_dt,
+        "min_dt" => min_dt,
+        "growth" => growth,
+        "max_halvings" => max_halvings,
+    )
+end
+
+# Function barriers to force specialization on the exact `state` struct type per element.
+# This eliminates all runtime reflection (`hasproperty`) overhead or boxing inside the deep quadrature loops!
+@inline function _get_out_stress(sigma, mat, state, is_plane_strain::Bool, nu_val::T) where T
+    is_plane_strain || return zero(T)
+    if hasproperty(state, :sigma_out)
+        return T(state.sigma_out)
+    elseif hasproperty(state, :sigma_zz)
+        return T(state.sigma_zz)
+    else
+        return nu_val * (sigma[1,1] + sigma[2,2])
+    end
+end
+
+@inline function _get_out_strain(strain, mat, state, is_plane_strain::Bool, nu_val::T) where T
+    is_plane_strain && return zero(T)
+    if hasproperty(state, :eps_out)
+        return T(state.eps_out)
+    elseif hasproperty(state, :eps_zz)
+        return T(state.eps_zz)
+    else
+        return -nu_val / (1 - nu_val) * (strain[1,1] + strain[2,2])
+    end
+end
+
+function compute_volume_averages(grid, dh, cv, mat, states_old, u::AbstractVector, dt::Real, setup_meta::Dict)
+    stress_sum = nothing
+    strain_sum = nothing
+    out_stress_sum = 0.0
+    out_strain_sum = 0.0
+    weight_sum = 0.0
+
+    is_2d = get(setup_meta, "is_2d", false)
+    is_plane_strain = is_2d && !get(setup_meta, "is_plane_stress", true)
+    
+    # Pre-extract material constants outside the loop
+    nu_val = hasproperty(mat, :nu) ? Float64(mat.nu) : (hasproperty(mat, :ν) ? Float64(mat.ν) : 0.3)
+
+    for cell_id in 1:getncells(grid)
+        coords = getcoordinates(grid, cell_id)
+        reinit!(cv, coords)
+        c_dofs = celldofs(dh, cell_id)
+        u_local = u[c_dofs]
+        cell_states = states_old[cell_id]
+        for qp in 1:getnquadpoints(cv)
+            weight = getdetJdV(cv, qp)
+            sigma = ConstitutiveModels._compute_stress_qp(mat, cv, nothing, qp, u_local, cell_states[qp], dt)
+            strain = function_symmetric_gradient(cv, qp, u_local)
+
+            if is_2d
+                # Using function barriers dynamically specializes the machine code 
+                # to the exact `state` type, yielding zero-cost reflection!
+                s_out = _get_out_stress(sigma, mat, cell_states[qp], is_plane_strain, typeof(sigma[1,1])(nu_val))
+                e_out = _get_out_strain(strain, mat, cell_states[qp], is_plane_strain, typeof(strain[1,1])(nu_val))
+                out_stress_sum += s_out * weight
+                out_strain_sum += e_out * weight
+            end
+
+            if stress_sum === nothing
+                stress_sum = zero(sigma)
+                strain_sum = zero(strain)
+            end
+            stress_sum += sigma * weight
+            strain_sum += strain * weight
+            weight_sum += weight
+        end
+    end
+
+    weight_sum == 0 && error("Failed to compute volume average because quadrature weight sum is zero.")
+    return stress_sum / weight_sum, strain_sum / weight_sum, out_stress_sum / weight_sum, out_strain_sum / weight_sum
+end
+
+function map_global_to_local_axis(axis_char::Char, setup_meta::Dict)
+    is_2d = get(setup_meta, "is_2d", false)
+    !is_2d && return lowercase(string(axis_char))
+
+    kept_axes = setup_meta["kept_axes"]
+    dropped_axis = setup_meta["dropped_axis"]
+
+    ax_map = Dict('x' => 1, 'y' => 2, 'z' => 3)
+    global_idx = ax_map[lowercase(axis_char)]
+
+    if global_idx == dropped_axis
+        return "dropped"
+    end
+
+    local_idx = findfirst(x -> x == global_idx, kept_axes)
+    return ["x", "y"][local_idx]
+end
+
+function map_global_to_local_tensor_dir(direction::String, setup_meta::Dict)
+    is_2d = get(setup_meta, "is_2d", false)
+    !is_2d && return lowercase(direction)
+
+    dir = lowercase(direction)
+    if length(dir) == 1
+        loc = map_global_to_local_axis(dir[1], setup_meta)
+        return loc == "dropped" ? "dropped" : loc
+    elseif length(dir) == 2
+        loc1 = map_global_to_local_axis(dir[1], setup_meta)
+        loc2 = map_global_to_local_axis(dir[2], setup_meta)
+        if loc1 == "dropped" || loc2 == "dropped"
+            return "dropped"
+        end
+        return loc1 * loc2
+    end
+    return dir
+end
+
+function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict, setup_meta, u, r_measure, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
+    force_sign = get(exp_config, "force_sign", -1.0)
+    is_2d = get(setup_meta, "is_2d", false)
+    for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}())
+        direction = spec["direction"]
+        kind = lowercase(spec["kind"])
+        name = spec["name"]
+
+        if kind == "force" || kind == "disp"
+            axis_char = direction[end]
+            local_axis = map_global_to_local_axis(axis_char, setup_meta)
+
+            if local_axis == "dropped"
+                push!(store[name], 0.0)
+            else
+                face_dofs = setup_meta["face_dofs"][local_axis]
+                if kind == "force"
+                    thickness = is_2d ? setup_meta["dims"][setup_meta["dropped_axis"]] : 1.0
+                    push!(store[name], force_sign * sum(r_measure[face_dofs]) * thickness)
+                else
+                    push!(store[name], sum(u[face_dofs]) / max(length(face_dofs), 1))
+                end
+            end
+        elseif kind == "stress" || kind == "strain"
+            loc_dir = map_global_to_local_tensor_dir(direction, setup_meta)
+            if loc_dir == "dropped"
+                push!(store[name], kind == "stress" ? out_stress_avg : out_strain_avg)
+            elseif contains(loc_dir, "dropped")
+                push!(store[name], 0.0)
+            else
+                push!(store[name], tensor_component_value(kind == "stress" ? stress_avg : strain_avg, loc_dir))
+            end
+        else
+            error("Unsupported output kind `$kind`.")
+        end
+    end
+end
+
+"""
+    compute_L0_A0(dims, normal_idx)
+
+Compute specimen length (L0) along the face-normal axis and cross-section area (A0) perpendicular to it,
+given 3D dimensions and the normal axis index (1=x, 2=y, 3=z).
+"""
+function compute_L0_A0(dims, normal_idx::Int)
+    L0 = dims[normal_idx]
+    other_dims = [dims[i] for i in 1:length(dims) if i != normal_idx]
+    A0 = prod(other_dims; init=1.0)
+    return L0, A0
+end
+
+function run_single_substep!(
+    u::Vector{Float64},
+    states_old,
+    states_new,
+    dt::Float64,
+    input_val::Float64,
+    control::String,
+    ch,
+    right_dofs::Vector{Int},
+    L0::Float64,
+    A0::Float64,
+    grid,
+    dh,
+    cv,
+    mat,
+    newton_max_iters::Int,
+    newton_tol::Float64,
+    K_global::SparseMatrixCSC,
+    r_global::Vector{Float64},
+    Ke_local::Matrix{Float64},
+    re_local::Vector{Float64}
+)
+    trial_u = copy(u)
+    if control == "Disp"
+        Ferrite.update!(ch, input_val)
+    elseif control == "Strain"
+        Ferrite.update!(ch, input_val * L0)
+    end
+    Ferrite.apply!(trial_u, ch)
+    r_ext = zeros(ndofs(dh))
+    if control == "Force"
+        r_ext[right_dofs] .= input_val / max(length(right_dofs), 1)
+    elseif control == "Stress"
+        r_ext[right_dofs] .= (input_val * A0) / max(length(right_dofs), 1)
+    end
+
+    last_r_measure = zeros(ndofs(dh))
+    coords = getcoordinates(grid, 1)
+    ue_local = zeros(ndofs_per_cell(dh))
+
+    for iter in 1:newton_max_iters
+        assembler = start_assemble(K_global, r_global)
+
+        for cell_id in 1:getncells(grid)
+            getcoordinates!(coords, grid, cell_id)
+            reinit!(cv, coords)
+            c_dofs = celldofs(dh, cell_id)
+            for (i, dof) in enumerate(c_dofs)
+                ue_local[i] = trial_u[dof]
+            end
+
+            fill!(Ke_local, 0.0)
+            fill!(re_local, 0.0)
+
+            for qp in 1:getnquadpoints(cv)
+                ConstitutiveModels.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
+            end
+
+            try
+                ConstitutiveModels._assemble_element!(Ke_local, re_local, states_new[cell_id], mat, cv, nothing, ue_local, dt)
+            catch err
+                if err isa DomainError || err isa LinearAlgebra.SingularException || err isa AssertionError
+                    return false, trial_u, deepcopy(states_old), last_r_measure
+                else
+                    rethrow(err)
+                end
+            end
+            assemble!(assembler, c_dofs, Ke_local, -re_local)
+        end
+
+        r_global .+= r_ext
+        last_r_measure .= r_global
+        apply_zero!(K_global, r_global, ch)
+        norm(r_global) < newton_tol && return true, trial_u, states_new, last_r_measure
+        try
+            trial_u .+= solve_newton_increment(K_global, r_global)
+        catch err
+            if err isa DomainError || err isa LinearAlgebra.SingularException
+                return false, trial_u, deepcopy(states_old), last_r_measure
+            else
+                rethrow(err)
+            end
+        end
+        Ferrite.apply!(trial_u, ch)
+    end
+    return false, trial_u, deepcopy(states_old), last_r_measure
+end
+
+function run_simulation(
+    params::Dict{String,Float64},
+    exp_config::Dict,
+    global_model_config::Dict,
+    material_builder::Function,
+    setup_builder::Function;
+    return_diagnostics::Bool=false,
+    penalty_mode::Bool=false,
+    eval_id::Int=0
+)
+    name = exp_config["_name"]
+    setup_res = setup_builder(name, exp_config, global_model_config)
+    grid, dh, cv, ch = setup_res[1:4]
+    setup_meta = if length(setup_res) >= 5 && setup_res[5] isa Dict
+        setup_res[5]
+    else
+        Dict{String,Any}("face_dofs" => Dict("x" => setup_res[5], "y" => Int[], "z" => Int[]), "dims" => get(get(exp_config, "Geometry", Dict()), "dimensions", [1.0, 1.0, 1.0]))
+    end
+
+    # Inject variables into setup_meta for post-processing
+    geom = haskey(exp_config, "Geometry") ? exp_config["Geometry"] : get(global_model_config, "Geometry", Dict())
+    runtime = get(exp_config, "Runtime", Dict{String,Any}())
+    setup_meta["is_2d"] = get(geom, "is_2d", false)
+    setup_meta["allow_lateral_contraction_x"] = get(runtime, "allow_lateral_contraction_x", true)
+    setup_meta["allow_lateral_contraction_y"] = get(runtime, "allow_lateral_contraction_y", true)
+    setup_meta["allow_lateral_contraction_z"] = get(runtime, "allow_lateral_contraction_z", true)
+
+    # Determine plane stress vs plane strain via the contraction flag of the dropped axis in 2D
+    # unless explicitly set in the configuration.
+    is_plane_stress = true
+    if setup_meta["is_2d"]
+        if haskey(runtime, "is_plane_stress")
+            is_plane_stress = runtime["is_plane_stress"]
+        elseif haskey(runtime, "is_plane_strain")
+            is_plane_stress = !runtime["is_plane_strain"]
+        else
+            dropped_axis = get(setup_meta, "dropped_axis", 3)
+            if dropped_axis == 1 && !setup_meta["allow_lateral_contraction_x"]
+                is_plane_stress = false
+            elseif dropped_axis == 2 && !setup_meta["allow_lateral_contraction_y"]
+                is_plane_stress = false
+            elseif dropped_axis == 3 && !setup_meta["allow_lateral_contraction_z"]
+                is_plane_stress = false
+            end
+        end
+    end
+    setup_meta["is_plane_stress"] = is_plane_stress
+
+    # Build material params: start from optimizer params, then inject 2D/plane-stress flags
+    mat_params = copy(params)
+    mat_params["is_2d"] = Float64(get(geom, "is_2d", false) ? 1.0 : 0.0)
+    mat_params["is_plane_stress"] = Float64(is_plane_stress ? 1.0 : 0.0)
+
+    mat = material_builder(mat_params)
+    n_qp = getnquadpoints(cv)
+    states_old = [[create_state(mat) for _ in 1:n_qp] for _ in 1:getncells(grid)]
+    u = zeros(ndofs(dh))
+    control = get(exp_config, "control", "Disp")
+    newton_max_iters = Int(get(runtime, "newton_max_iters", get(global_model_config, "newton_max_iters", 25)))
+    newton_tol = Float64(get(runtime, "newton_tol", get(global_model_config, "newton_tol", 1e-6)))
+    schedule = build_simulation_schedule(exp_config)
+
+    # Direction-dependent L0/A0
+    normal_idx = get(setup_meta, "global_normal_idx", get(setup_meta, "normal_idx", 1))
+    dims = get(setup_meta, "dims", [1.0, 1.0, 1.0])
+    L0, A0 = compute_L0_A0(dims, normal_idx)
+
+    local_load_component = get(setup_meta, "load_component", lowercase(get(exp_config, "load_component", "x")))
+    right_dofs = get(setup_meta["face_dofs"], local_load_component, Int[])
+    times = Float64[0.0]
+    inputs = Float64[input_value_at(exp_config, 0.0)]
+    sim_outputs_dict = Dict{String,Vector{Float64}}(spec["name"] => Float64[0.0] for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}()))
+    last_force_vector = zeros(ndofs(dh))
+    last_dt = 0.0
+    history = Vector{Dict{String,Any}}()
+    return_diagnostics && push!(history, Dict("time" => 0.0, "u" => copy(u), "force_vector" => copy(last_force_vector), "states_old" => deepcopy(states_old), "dt" => 0.0))
+
+    # --- Pre-allocate for high-performance Newton Loop ---
+    K_global = allocate_matrix(dh)
+    r_global = zeros(ndofs(dh))
+    Ke_local = zeros(ndofs_per_cell(dh), ndofs_per_cell(dh))
+    re_local = zeros(ndofs_per_cell(dh))
+    states_new = [[create_state(mat) for _ in 1:n_qp] for _ in 1:getncells(grid)]
+    # -----------------------------------------------------
+
+    build_diagnostics = function (; failed_at_time=nothing, failure_reason=nothing)
+        diagnostics = Dict{String,Any}(
+            "grid" => grid,
+            "dh" => dh,
+            "cv" => cv,
+            "ch" => ch,
+            "right_dofs" => right_dofs,
+            "material" => mat,
+            "u" => copy(u),
+            "force_vector" => copy(last_force_vector),
+            "states_old" => deepcopy(states_old),
+            "dt_last" => last_dt,
+            "history" => history,
+            "setup_meta" => setup_meta,
+        )
+        if !isnothing(failed_at_time)
+            diagnostics["failed_at_time"] = failed_at_time
+            diagnostics["last_converged_time"] = current_time
+            diagnostics["failure_reason"] = failure_reason
+            diagnostics["partial"] = true
+        end
+        return diagnostics
+    end
+
+    current_time = 0.0
+    next_dt = min(schedule["start_dt"], schedule["first_step"])
+    while current_time < schedule["total_time"] - 1e-12
+        target_end = current_time == 0.0 ? schedule["first_step"] : schedule["total_time"]
+        dt = min(next_dt, target_end - current_time, schedule["max_dt"])
+        dt = max(dt, 1e-15)  # prevent zero dt
+        halvings = 0
+        success = false
+        committed_u = copy(u)
+        committed_r = copy(last_force_vector)
+
+        while !success
+            end_time = current_time + dt
+            input_val = input_value_at(exp_config, end_time)
+            substep = run_single_substep!(u, states_old, states_new, dt, input_val, control, ch, right_dofs, L0, A0, grid, dh, cv, mat, newton_max_iters, newton_tol, K_global, r_global, Ke_local, re_local)
+            success = substep[1]
+            if success
+                committed_u = substep[2]
+                committed_r = substep[4]
+                # Swap buffer pointers so that we don't need to copy states over
+                states_old, states_new = states_new, states_old
+            else
+                adaptive = get(runtime, "adaptive_timestep", true)
+                can_retry = adaptive && halvings < schedule["max_halvings"] && dt > schedule["min_dt"]
+                if !can_retry
+                    if penalty_mode
+                        eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
+                        reason = adaptive ? (halvings >= schedule["max_halvings"] ? "Exhausted $halvings halvings." : "Reached min_dt limit ($(schedule["min_dt"])).") : "Adaptive stepping disabled."
+                        @warn "Time stepping failed$eval_str for experiment `$name` at time $(current_time + dt). $reason Returning penalty."
+                        if return_diagnostics
+                            diagnostics = build_diagnostics(failed_at_time=current_time + dt, failure_reason=reason)
+                            return times, inputs, sim_outputs_dict, diagnostics, :penalty
+                        end
+                        return times, inputs, sim_outputs_dict, :penalty
+                    else
+                        reason = adaptive ? "Exhausted $halvings halvings or reached min_dt." : "Adaptive stepping disabled."
+                        error("Newton convergence failed for experiment `$name` at time $(current_time + dt). $reason")
+                    end
+                end
+                halvings += 1
+                dt = max(dt / 2, schedule["min_dt"])
+            end
+        end
+
+        for cell_id in 1:getncells(grid), qp in 1:n_qp
+            # Note: states_old now holds the newly converged states because of the swap above
+            # states_new holds the old states, so we will overwrite it in the next step automatically. 
+            update_state!(states_old[cell_id][qp])
+        end
+        u .= committed_u
+        last_force_vector .= committed_r
+        current_time += dt
+        last_dt = dt
+        push!(times, current_time)
+        push!(inputs, input_value_at(exp_config, current_time))
+
+        stress_avg, strain_avg, out_stress_avg, out_strain_avg = compute_volume_averages(grid, dh, cv, mat, states_old, u, dt, setup_meta)
+        extract_outputs!(sim_outputs_dict, exp_config, setup_meta, u, last_force_vector, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
+
+        return_diagnostics && push!(history, Dict("time" => current_time, "u" => copy(u), "force_vector" => copy(last_force_vector), "states_old" => deepcopy(states_old), "dt" => dt))
+        # Gradual regrowth: increase dt by growth factor, capped at max_dt
+        next_dt = min(schedule["max_dt"], max(schedule["min_dt"], dt * schedule["growth"]))
+    end
+
+    sim_output_final = sim_outputs_dict
+    if !return_diagnostics
+        return times, inputs, sim_output_final
+    end
+
+    diagnostics = build_diagnostics()
+    return times, inputs, sim_output_final, diagnostics
+end
