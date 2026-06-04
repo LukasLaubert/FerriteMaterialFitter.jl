@@ -172,7 +172,7 @@ function compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u::AbstractVect
 
         for qp in 1:n_qp
             qp_state = cell_states[qp]
-            sigma_raw = ConstitutiveModels._compute_stress_qp(mat, cv, nothing, qp, u_local, qp_state, dt)
+            sigma_raw = FerriteMaterials._compute_stress_qp(mat, cv, nothing, qp, u_local, qp_state, dt)
             strain_raw = function_symmetric_gradient(cv, qp, u_local)
 
             # Promote to 3D early while we have the material state

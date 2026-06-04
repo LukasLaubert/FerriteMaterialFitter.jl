@@ -108,7 +108,7 @@ function compute_volume_averages(grid, dh, cv, mat, states_old, u::AbstractVecto
         cell_states = states_old[cell_id]
         for qp in 1:getnquadpoints(cv)
             weight = getdetJdV(cv, qp)
-            sigma = ConstitutiveModels._compute_stress_qp(mat, cv, nothing, qp, u_local, cell_states[qp], dt)
+            sigma = FerriteMaterials._compute_stress_qp(mat, cv, nothing, qp, u_local, cell_states[qp], dt)
             strain = function_symmetric_gradient(cv, qp, u_local)
 
             if is_2d
@@ -171,9 +171,12 @@ function map_global_to_local_tensor_dir(direction::String, setup_meta::Dict)
     return dir
 end
 
-function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict, setup_meta, u, r_measure, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
+function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict, setup_meta, u, r_measure, input_val::Float64, A0::Float64, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
     force_sign = get(exp_config, "force_sign", -1.0)
     is_2d = get(setup_meta, "is_2d", false)
+    control = lowercase(string(get(exp_config, "control", "Disp")))
+    input_axis = lowercase(string(get(exp_config, "load_component", "x")))
+
     for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}())
         direction = spec["direction"]
         kind = lowercase(spec["kind"])
@@ -188,8 +191,22 @@ function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
             else
                 face_dofs = setup_meta["face_dofs"][local_axis]
                 if kind == "force"
-                    thickness = is_2d ? setup_meta["dims"][setup_meta["dropped_axis"]] : 1.0
-                    push!(store[name], force_sign * sum(r_measure[face_dofs]) * thickness)
+                    out_axis = lowercase(direction)
+                    if control in ("force", "stress") && out_axis == input_axis
+                        # Traction control: the loaded face is FREE, so
+                        # r_measure at face_dofs vanishes at Newton convergence.
+                        # The applied force is the input itself.
+                        applied = control == "force" ? input_val : input_val * A0
+                        push!(store[name], applied)
+                    else
+                        # Disp/Strain: loaded face is constrained -> reaction
+                        # at the Dirichlet DOFs (captured before apply_zero!).
+                        # Force/Stress on a non-load direction: residual at
+                        # the free face_dofs is ~0, which is the correct
+                        # "no force here" answer.
+                        thickness = is_2d ? setup_meta["dims"][setup_meta["dropped_axis"]] : 1.0
+                        push!(store[name], force_sign * sum(r_measure[face_dofs]) * thickness)
+                    end
                 else
                     push!(store[name], sum(u[face_dofs]) / max(length(face_dofs), 1))
                 end
@@ -277,11 +294,11 @@ function run_single_substep!(
             fill!(re_local, 0.0)
 
             for qp in 1:getnquadpoints(cv)
-                ConstitutiveModels.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
+                FerriteMaterials.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
             end
 
             try
-                ConstitutiveModels._assemble_element!(Ke_local, re_local, states_new[cell_id], mat, cv, nothing, ue_local, dt)
+                FerriteMaterials._assemble_element!(Ke_local, re_local, states_new[cell_id], mat, cv, nothing, ue_local, dt)
             catch err
                 if err isa DomainError || err isa LinearAlgebra.SingularException || err isa AssertionError
                     return false, trial_u, deepcopy(states_old), last_r_measure
@@ -429,6 +446,7 @@ function run_simulation(
         success = false
         committed_u = copy(u)
         committed_r = copy(last_force_vector)
+        input_val = 0.0  # hoisted so it survives the inner substepping loop
 
         while !success
             end_time = current_time + dt
@@ -476,7 +494,7 @@ function run_simulation(
         push!(inputs, input_value_at(exp_config, current_time))
 
         stress_avg, strain_avg, out_stress_avg, out_strain_avg = compute_volume_averages(grid, dh, cv, mat, states_old, u, dt, setup_meta)
-        extract_outputs!(sim_outputs_dict, exp_config, setup_meta, u, last_force_vector, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
+        extract_outputs!(sim_outputs_dict, exp_config, setup_meta, u, last_force_vector, input_val, A0, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
 
         return_diagnostics && push!(history, Dict("time" => current_time, "u" => copy(u), "force_vector" => copy(last_force_vector), "states_old" => deepcopy(states_old), "dt" => dt))
         # Gradual regrowth: increase dt by growth factor, capped at max_dt
