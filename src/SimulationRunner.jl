@@ -56,6 +56,12 @@ function build_simulation_schedule(exp_conf::Dict)
     min_dt = get(runtime, "min_timestep", min(default_dt, first_step) / 1024)
     growth = get(runtime, "timestep_increase_factor", 1.1)
     max_halvings = Int(get(runtime, "max_halvings", 12))
+    # Guard against runaway evaluations: a pathological parameter set can make the
+    # material converge only at a tiny dt, so the adaptive loop would otherwise grind
+    # through millions of accepted steps instead of failing fast. Cap the number of
+    # accepted steps at a generous multiple of the nominal count; exceeding it is
+    # treated like a non-converging step (penalty during optimization).
+    step_budget = max(1, Int(get(runtime, "max_sim_steps", max(1000, 25 * num_simsteps))))
     return Dict(
         "first_step" => first_step,
         "total_time" => total_time,
@@ -64,6 +70,7 @@ function build_simulation_schedule(exp_conf::Dict)
         "min_dt" => min_dt,
         "growth" => growth,
         "max_halvings" => max_halvings,
+        "step_budget" => step_budget,
     )
 end
 
@@ -436,8 +443,22 @@ function run_simulation(
     end
 
     current_time = 0.0
+    accepted_steps = 0
     next_dt = min(schedule["start_dt"], schedule["first_step"])
     while current_time < schedule["total_time"] - 1e-12
+        if accepted_steps >= schedule["step_budget"]
+            reason = "Exceeded accepted-step budget ($(schedule["step_budget"])); the adaptive timestep collapsed for these parameters."
+            if penalty_mode
+                eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
+                @warn "Time stepping exceeded step budget$eval_str for experiment `$name` at time $current_time. Returning penalty."
+                if return_diagnostics
+                    diagnostics = build_diagnostics(failed_at_time=current_time, failure_reason=reason)
+                    return times, inputs, sim_outputs_dict, diagnostics, :penalty
+                end
+                return times, inputs, sim_outputs_dict, :penalty
+            end
+            error("Step budget exceeded for experiment `$name` at time $current_time. $reason")
+        end
         target_end = current_time == 0.0 ? schedule["first_step"] : schedule["total_time"]
         dt = min(next_dt, target_end - current_time, schedule["max_dt"])
         dt = max(dt, 1e-15)  # prevent zero dt
@@ -491,6 +512,7 @@ function run_simulation(
         u .= committed_u
         last_force_vector .= committed_r
         current_time += dt
+        accepted_steps += 1
         last_dt = dt
         push!(times, current_time)
         push!(inputs, input_value_at(exp_config, current_time))

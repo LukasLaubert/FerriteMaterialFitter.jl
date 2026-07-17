@@ -167,6 +167,8 @@ function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
         runtime["min_timestep"] = parse_float_like(val_cell)
     elseif canonical == "max_halvings"
         runtime["max_halvings"] = Int(round(parse_float_like(val_cell)))
+    elseif canonical == "max_sim_steps"
+        runtime["max_sim_steps"] = Int(round(parse_float_like(val_cell)))
     elseif canonical == "timestep_increase_factor"
         runtime["timestep_increase_factor"] = parse_float_like(val_cell)
     elseif canonical == "newton_max_iters"

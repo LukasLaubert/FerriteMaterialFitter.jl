@@ -22,6 +22,7 @@ const CONFIG_KEY_ALIASES = Dict(
     "max_timestep" => ("max_timestep", "maximum_timestep", "max_dt", "max timestep"),
     "min_timestep" => ("min_timestep", "minimum_timestep", "min_dt", "min timestep"),
     "max_halvings" => ("max_halvings", "max_substep_halvings", "max dt halvings"),
+    "max_sim_steps" => ("max_sim_steps", "max_simsteps", "step_budget", "max sim steps", "max steps"),
     "timestep_increase_factor" => ("timestep_increase_factor", "dt_increase_factor", "timestep growth factor"),
     "newton_max_iters" => ("newton_max_iters", "newton_iterations", "newton max iterations"),
     "newton_tol" => ("newton_tol", "newton_tolerance", "newton tolerance"),
@@ -387,6 +388,8 @@ function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, va
         runtime["min_timestep"] = parse_float_like(value)
     elseif canonical == "max_halvings"
         runtime["max_halvings"] = Int(round(parse_float_like(value)))
+    elseif canonical == "max_sim_steps"
+        runtime["max_sim_steps"] = Int(round(parse_float_like(value)))
     elseif canonical == "timestep_increase_factor"
         runtime["timestep_increase_factor"] = parse_float_like(value)
     elseif canonical == "newton_max_iters"
