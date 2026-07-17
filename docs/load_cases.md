@@ -1,0 +1,226 @@
+# Workbook schema and load-case conventions
+
+This document describes how `FerriteMaterialFitter` reads a `.xlsx` workbook
+end-to-end. It is the authoritative reference for the column conventions and
+keywords the Fitter auto-recognizes. The canonical worked example is
+`projects/LinearElasticTest/LinearElasticData.xlsx`; every convention below
+is exercised there.
+
+---
+
+## Workbook layout
+
+A workbook has three kinds of sheets, distinguished by content (not by name):
+
+| Sheet kind | How it is identified | Example sheet name |
+|------------|----------------------|--------------------|
+| Global config | sheet named `config` (case-insensitive) | `config` |
+| Material     | sheet name matches a key or `display_name` in `MATERIAL_MODEL_REGISTRY` | `Hooke`, `VEPD_Detrez_AD` |
+| Experiment   | any other non-empty sheet that is not prefixed with `_` | `TensionForce`, `ShearSimpleXZ_xFree` |
+
+Sheets whose names start with `_` are silently ignored. This is the
+recommended way to keep notes, scratch data, or alternative experiment
+definitions in the workbook without confusing the Fitter.
+
+---
+
+## `config` sheet
+
+Four columns: `Setting | Value | Description | Tab-overwritable`.
+
+| Column | Purpose |
+|--------|---------|
+| `Setting`  | Canonical key, e.g. `method`, `max_iterations`, `dimensions` |
+| `Value`    | The value the Fitter should use; the type is parsed from the cell |
+| `Description` | Free-form text, ignored by the Fitter but rendered back to the user |
+| `Tab-overwritable` | `true`/`false`: whether an experiment sheet may override this setting locally |
+
+Recognized canonical keys (with their accepted aliases) live in
+`src/ConfigParser.jl:CONFIG_KEY_ALIASES`. The most common ones:
+
+| Canonical key | Aliases | Default |
+|---------------|---------|---------|
+| `method` | `optimization_method`, `optimizer`, `optimization method` | `ParticleSwarm` |
+| `max_iterations` | `max_iter`, `iterations`, `max iterations` | `20` |
+| `pop_size` | `population_size`, `swarm_size`, `particles`, `population` | `16` |
+| `num_simsteps` | `num_steps`, `simulation_steps`, `number of simulation steps` | `12` |
+| `start_timestep` | `initial_timestep`, `initial_dt` | `nothing` |
+| `max_timestep` | `maximum_timestep`, `max_dt` | `nothing` |
+| `min_timestep` | `minimum_timestep`, `min_dt` | `1e-6` |
+| `max_halvings` | `max_substep_halvings`, `max dt halvings` | `12` |
+| `timestep_increase_factor` | `dt_increase_factor`, `timestep growth factor` | `1.1` |
+| `newton_max_iters` | `newton_iterations` | `25` |
+| `newton_tol` | `newton_tolerance` | `1e-6` |
+| `error_factor` | `value_error_factor`, `global_error_factor` | `1.0` |
+| `slope_error_factor` | `lambda`, `global_slope_error_factor` | `0.0` |
+| `penalty_value` | `penalty`, `penalty_error` | `1e9` |
+| `dimensions` | `size`, `specimen_dimensions` | `[1.0, 1.0, 1.0]` |
+| `num_elements` | `nels`, `elements`, `mesh_elements` | `[1, 1, 1]` |
+| `interpolation_order` | `element_order`, `order` | `1` |
+| `element_type` | `cell_type`, `element_family`, `mesh_type` | `hypercube` |
+| `boundary_handling` | `bc_mode`, `boundary mode`, `boundary_mode` | `minimal_anchor` |
+| `allow_lateral_contraction` | `lateral_contraction`, `free_lateral` | `true` (sets all three axes) |
+| `allow_lateral_contraction_x/_y/_z` | `lateral_contraction_x/y/z`, `free_lateral_x/y/z` | `true` |
+| `plane_stress` | `plane stress` | `true` (sets both `is_plane_stress` and `is_plane_strain`) |
+| `plane_strain` | `plane strain` | `false` |
+| `save_plots` | `plots` | `true` |
+| `save_csv` | `csv` | `true` |
+| `save_vtk` | `vtk` | `true` |
+| `vtk_mode` | `vtk mode` | `full` (use `final` for last-step only) |
+
+`method` must be one of `ParticleSwarm`, `NelderMead`, `BlackBoxOptim`,
+`Fminbox`. Unknown methods raise a hard error.
+
+### `boundary_handling` keyword
+
+The keyword controls how the support face of the loaded specimen is
+constrained, and only matters for the `simple_shear` and `shear` load cases
+(matters less for normal tension, which gets a single clamped face by
+default). Two values are recognized; the parser also accepts many aliases
+(see `parse_boundary_handling` in `src/ConfigParser.jl:351`):
+
+| Value | Aliases | What it does |
+|-------|---------|--------------|
+| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | The support face is mostly free in the load direction. Only enough corner DOFs are anchored to remove rigid-body modes (a cantilever-style setup). |
+| `full_clamp` | `full`, `legacy`, `clamp`, `clamped`, `face`, `faces`, `fullface`, `fullside` | The support face is fully clamped in every direction. The loaded face is then translated rigidly. This is the closer-to-idealized "true" simple-shear. |
+
+`minimal_anchor` is the default and matches the textbook "minimal" end-shear
+treatment; `full_clamp` removes the cantilever-bending artifact and is the
+recommended choice when the test data corresponds to a fully-clamped
+specimen. The same option can be set per-experiment by adding a
+`boundary_handling` key on the experiment sheet's local config block (the
+config sheet's `Tab-overwritable` column controls whether per-experiment
+overrides are allowed for a given key).
+
+### Lateral-contraction flags
+
+The four flags `allow_lateral_contraction`, `allow_lateral_contraction_x`,
+`allow_lateral_contraction_y`, `allow_lateral_contraction_z` independently
+gate whether each face of the specimen is free to contract. The global
+`allow_lateral_contraction` (default `true`) is a convenience that
+broadcasts to all three axes; per-axis flags take precedence when both are
+set.
+
+In **2D** mode the dropped axis is treated specially: if its
+`allow_lateral_contraction_*` flag is `true`, the Fitter assumes plane
+stress; if `false`, plane strain. The `plane_stress` / `plane_strain` config
+keys can override this directly.
+
+---
+
+## Material sheet
+
+One sheet per material model. The sheet name must match a known material
+(case- and punctuation-insensitive); the supported ones (current registry)
+are:
+
+| Sheet name | `display_name` | Class |
+|------------|----------------|-------|
+| `Hooke` | `Hooke` | Linear elastic |
+| `NeoHooke` | `NeoHooke` | Hyperelastic |
+| `VEPD_Detrez_AD` | `VEPD_Detrez_AD` | Viscoelastic-plastic-damage |
+| `VEVP_Zhao_AD` | `VEVP_Zhao_AD` | Viscoelastic-viscoplastic |
+| `VEVP_Mustafa_AD` | `VEVP_Mustafa_AD` | Viscoelastic-viscoplastic |
+
+`src/ConfigParser.jl:MATERIAL_MODEL_REGISTRY` is the source of truth.
+
+Eight columns: `ID | Parameters | Lower bound | Initial value | Upper bound
+| Type | Formula | Notes`.
+
+| Column | Purpose |
+|--------|---------|
+| `ID` | Optimizer ID (auto-incremented if blank) |
+| `Parameters` | Parameter name; the Fitter lowercases and trims it |
+| `Lower bound` / `Upper bound` | Optimization search range (default `[0.0, 9_999_999.0]`) |
+| `Initial value` | Optimizer start point; if blank, `(min + max) / 2` |
+| `Type` | `default` (optimized), `fixed` (constant), `set by` (derived from a formula) |
+| `Formula` | An expression in terms of other parameter names, e.g. `1/tau` (only for `set by` rows) |
+| `Notes` | Free text, ignored |
+| Any other column header | A *named parameter set* (see below) |
+
+### Named parameter sets
+
+Any header in the material sheet that is not one of the canonical eight is
+treated as the name of a *named parameter set*. A named set is a column of
+values for the row's parameter; you can refer to one by passing
+`mode = "<set name>"` to `run_optimization`, and the Fitter will evaluate a
+single simulation at that set of values (useful for quick
+"what does parameter combination X predict?" runs).
+
+---
+
+## Experiment sheets
+
+Every other sheet is treated as one experiment. The first row is the column
+headers (e.g. `Time`, `Force_X`, `Disp_X`); the second row carries the role
+markers `INPUT` (column that drives the simulation) and `TARGET` (column the
+Fitter tries to match). Rows below the headers contain the time series.
+
+### Header parsing
+
+A column header of the form `<Quantity>_<Direction>` (e.g. `Disp_X`,
+`Force_XZ`, `Stress_Y`, `simple Shear XZ`) is parsed automatically. The
+parser is tolerant of whitespace, case, and an optional `simple` prefix on
+shear headers.
+
+| Token | Meaning |
+|-------|---------|
+| Quantity ∈ {`Disp`, `Strain`, `Force`, `Stress`} | Sets the simulation control (`control` field on the experiment) |
+| `Disp`    | Displacement control: the input is a displacement; the target is the reaction force |
+| `Strain`  | Strain control: the input is a strain (interpreted as `eps * L0`); the target is the reaction force |
+| `Force`   | Force control: the input is a total force; the target is the resulting displacement |
+| `Stress`  | Stress control: the input is a stress (interpreted as `sigma * A0`); the target is the resulting displacement |
+| Direction ∈ {`X`, `Y`, `Z`} (normal) or {`XY`, `XZ`, `YZ`} (shear) | Sets the load direction |
+| Prefix `simple` (shear only) | Marks a "true" simple-shear loading and steers the boundary handling on the support face |
+
+`load_case` is derived from the combination of `Quantity` and `Direction`:
+
+| Input | Direction | `load_case` |
+|-------|-----------|-------------|
+| `Disp_X` / `Force_X` / `Strain_X` / `Stress_X` | normal | `normal` |
+| `Disp_XY` / `Force_XY` / ... | shear with the `simple` prefix | `simple_shear` |
+| `Disp_XY` / `Force_XY` / ... | shear without the `simple` prefix | `shear` |
+
+(The "structural end-shear" `shear` case is the legacy clamped-base-plate
+setup; `simple_shear` is the textbook idealization.)
+
+### `control` field
+
+The experiment's `control` value is set to the input's `Quantity` token
+exactly as parsed (`Disp`, `Strain`, `Force`, or `Stress`; case-preserving).
+This is the string the simulation runner compares against to decide which
+constraint to apply (`if control == "Disp"` etc.). Make sure it is one of
+those four capitalized values; lowercase is silently treated as "Disp"
+fallback and the load will not be applied.
+
+### `force_sign` convention
+
+The Fitter captures the residual vector BEFORE `Ferrite.apply_zero!` so
+that, for displacement-controlled tests, the entries at the loaded face are
+the internal reaction force. With Ferrite's assembly sign
+(`assemble!(..., -re_local)`) the reaction at the loaded face is `+F` for a
+tensile test, and the Fitter multiplies by `force_sign = -1.0` by default
+to report the user-facing reaction (positive = tension).
+
+Override by setting `force_sign = +1.0` in the experiment's `Runtime` block
+or via the per-experiment config override if you already use the
+`-R_int` sign convention.
+
+---
+
+## Per-experiment config block
+
+Some experiment sheets can override global config settings. The
+`Tab-overwritable` column in the `config` sheet gates which keys are
+overrideable; if an experiment has its own `Setting | Value` table (anywhere
+in the sheet, typically at the bottom), those rows are merged onto the
+`Runtime` block for that experiment.
+
+Per-experiment overrides are most commonly used for:
+
+- `boundary_handling`: pick `minimal_anchor` for one shear test and
+  `full_clamp` for another.
+- `allow_lateral_contraction_x/_y/_z`: e.g. lock a particular face to mimic
+  a plane-strain or plane-stress condition.
+- `newton_tol` / `newton_max_iters`: tighten convergence for a particularly
+  delicate test.

@@ -19,12 +19,17 @@ using SparseArrays
 using FerriteMaterials
 # Re-exporting materials and states for projects
 export AbstractMaterial, AbstractMaterialState, NoState,
-    is_linear, create_state, update_state!,
-    deformation_gradient,
-    Linearelasticity, Hooke, Hooke2D, Hyperelasticity, NeoHooke,
-    VEVPZhaoAT, VEVPZhaoAD,
-    VEPDDetrez,
-    VEVPMustafaAD
+    LocalAssemblyFailure, RemoteAssemblyFailure,
+    is_linear, create_state, update_state!, revert_state!, copy_state!,
+    deformation_gradient, compute_PK1_3D, update_state_from_3D!,
+    TimeStepController, TimeStepControllerExhausted, accept_step!, reject_step!, reset!,
+    GenericMaterialAssembler, create_assembler, stiffness_matrix, try_stiffness_matrix,
+    compute_forces, compute_stresses, update_states!, revert_states!,
+    Hooke, Hooke2D, NeoHooke, ArrudaBoyce, MooneyRivlin, Ogden, J2Plasticity,
+    VEPD_Detrez2010, VEPD_Detrez2010ConvergenceError,
+    VEVP_Zhao2021_AD, VEVP_Zhao2021_AT,
+    VEVP_MOAMMM, VEVP_MOAMMMConvergenceError,
+    PlaneStrain, PlaneStress, PlaneStressConvergenceError
 
 # Include core components
 include("ConfigParser.jl")

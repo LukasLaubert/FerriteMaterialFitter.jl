@@ -7,7 +7,9 @@ using LinearAlgebra
 
 function solve_newton_increment(K, r)
     try
-        return K \ r
+        return Base.disable_sigint() do
+            K \ r
+        end
     catch err
         if err isa LinearAlgebra.SingularException
             K_reg = copy(K)
@@ -16,7 +18,9 @@ function solve_newton_increment(K, r)
             for i in axes(K_reg, 1)
                 K_reg[i, i] += reg
             end
-            return K_reg \ r
+            return Base.disable_sigint() do
+                K_reg \ r
+            end
         end
         rethrow(err)
     end
@@ -184,6 +188,7 @@ function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
 
         if kind == "force" || kind == "disp"
             axis_char = direction[end]
+            out_axis = lowercase(string(axis_char))
             local_axis = map_global_to_local_axis(axis_char, setup_meta)
 
             if local_axis == "dropped"
@@ -191,19 +196,10 @@ function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
             else
                 face_dofs = setup_meta["face_dofs"][local_axis]
                 if kind == "force"
-                    out_axis = lowercase(direction)
                     if control in ("force", "stress") && out_axis == input_axis
-                        # Traction control: the loaded face is FREE, so
-                        # r_measure at face_dofs vanishes at Newton convergence.
-                        # The applied force is the input itself.
-                        applied = control == "force" ? input_val : input_val * A0
-                        push!(store[name], applied)
+                        applied_force = control == "force" ? input_val : input_val * A0
+                        push!(store[name], applied_force)
                     else
-                        # Disp/Strain: loaded face is constrained -> reaction
-                        # at the Dirichlet DOFs (captured before apply_zero!).
-                        # Force/Stress on a non-load direction: residual at
-                        # the free face_dofs is ~0, which is the correct
-                        # "no force here" answer.
                         thickness = is_2d ? setup_meta["dims"][setup_meta["dropped_axis"]] : 1.0
                         push!(store[name], force_sign * sum(r_measure[face_dofs]) * thickness)
                     end
@@ -294,13 +290,16 @@ function run_single_substep!(
             fill!(re_local, 0.0)
 
             for qp in 1:getnquadpoints(cv)
-                FerriteMaterials.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
+                copied_state = FerriteMaterials.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
+                if copied_state isa FerriteMaterials.AbstractMaterialState
+                    states_new[cell_id][qp] = copied_state
+                end
             end
 
             try
                 FerriteMaterials._assemble_element!(Ke_local, re_local, states_new[cell_id], mat, cv, nothing, ue_local, dt)
             catch err
-                if err isa DomainError || err isa LinearAlgebra.SingularException || err isa AssertionError
+                if err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError || err isa LinearAlgebra.SingularException || err isa AssertionError
                     return false, trial_u, deepcopy(states_old), last_r_measure
                 else
                     rethrow(err)
@@ -446,8 +445,8 @@ function run_simulation(
         success = false
         committed_u = copy(u)
         committed_r = copy(last_force_vector)
-        input_val = 0.0  # hoisted so it survives the inner substepping loop
 
+        input_val = 0.0
         while !success
             end_time = current_time + dt
             input_val = input_value_at(exp_config, end_time)
@@ -482,9 +481,12 @@ function run_simulation(
         end
 
         for cell_id in 1:getncells(grid), qp in 1:n_qp
-            # Note: states_old now holds the newly converged states because of the swap above
-            # states_new holds the old states, so we will overwrite it in the next step automatically. 
-            update_state!(states_old[cell_id][qp])
+            # Note: states_old now holds the newly converged states because of the swap above.
+            # Some state APIs mutate in place, while immutable states return a replacement.
+            updated_state = FerriteMaterials.update_state!(states_old[cell_id][qp])
+            if updated_state isa FerriteMaterials.AbstractMaterialState
+                states_old[cell_id][qp] = updated_state
+            end
         end
         u .= committed_u
         last_force_vector .= committed_r

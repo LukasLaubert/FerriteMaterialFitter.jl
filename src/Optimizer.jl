@@ -10,6 +10,13 @@ mutable struct OptimizationState
 end
 OptimizationState() = OptimizationState(0, "", "", ReentrantLock(), Dict{String,Any}())
 
+function configure_interrupt_handling!()
+    if isdefined(Base, :exit_on_sigint)
+        Base.exit_on_sigint(false)
+    end
+    return nothing
+end
+
 """Format a params Dict in the order defined by _parameter_rows for deterministic log output."""
 function format_params_ordered(params::Dict, config::Dict)
     param_rows = get(config, "_parameter_rows", Vector{Dict{String,Any}}())
@@ -199,6 +206,84 @@ function resolve_material_builder(config::Dict, material_builder)
     return config["_material_builder"]
 end
 
+function contains_interrupt_exception(err)
+    err isa InterruptException && return true
+    if err isa Base.CapturedException
+        return contains_interrupt_exception(err.ex)
+    elseif err isa Base.CompositeException
+        return any(contains_interrupt_exception, err.exceptions)
+    elseif err isa LoadError
+        return contains_interrupt_exception(err.error)
+    end
+    return occursin("InterruptException", sprint(showerror, err))
+end
+
+function is_blackboxoptim_empty_archive_error(err)
+    err isa BoundsError || return false
+    archive = getfield(err, :a)
+    try
+        isempty(archive) || return false
+        return occursin("BlackBoxOptim.TopListIndividual", string(eltype(archive)))
+    catch
+        return false
+    end
+end
+
+function start_parameter_dict(config::Dict; params_override::Dict{String,Float64}=Dict{String,Float64}())
+    params = Dict{String,Float64}()
+    for (name, val) in config["Parameters"]
+        params[name] = haskey(val, "start") ? Float64(val["start"]) : 0.0
+    end
+    for (name, value) in params_override
+        params[name] = value
+    end
+    apply_formulas!(params, config)
+    return params
+end
+
+function material_params_for_config(params::Dict{String,Float64}, config::Dict)
+    mat_params = copy(params)
+    geom = get(get(config, "Model", Dict()), "Geometry", Dict())
+    runtime = get(config, "Runtime", Dict())
+    is_2d = get(geom, "is_2d", false)
+    is_plane_stress = true
+
+    if is_2d
+        if haskey(runtime, "is_plane_stress")
+            is_plane_stress = runtime["is_plane_stress"]
+        elseif haskey(runtime, "is_plane_strain")
+            is_plane_stress = !runtime["is_plane_strain"]
+        else
+            dropped_axis = get(geom, "dropped_axis", 3)
+            if dropped_axis == 1 && !get(runtime, "allow_lateral_contraction_x", true)
+                is_plane_stress = false
+            elseif dropped_axis == 2 && !get(runtime, "allow_lateral_contraction_y", true)
+                is_plane_stress = false
+            elseif dropped_axis == 3 && !get(runtime, "allow_lateral_contraction_z", true)
+                is_plane_stress = false
+            end
+        end
+    end
+
+    mat_params["is_2d"] = is_2d ? 1.0 : 0.0
+    mat_params["is_plane_stress"] = is_plane_stress ? 1.0 : 0.0
+    return mat_params
+end
+
+function validate_material_builder!(config::Dict, material_builder::Function; params_override::Dict{String,Float64}=Dict{String,Float64}())
+    params = start_parameter_dict(config; params_override=params_override)
+    model_name = get(config, "_material_model_name", get(config, "_material_registry_key", "?"))
+    try
+        mat = material_builder(material_params_for_config(params, config))
+        if !(mat isa FerriteMaterials.AbstractMaterial)
+            error("builder returned $(typeof(mat)); expected FerriteMaterials.AbstractMaterial")
+        end
+    catch err
+        error("Material preflight failed for `$model_name`: $(sprint(showerror, err))")
+    end
+    return nothing
+end
+
 """
     log_startup_overview(config, experiments, names, x0, lower, upper)
 
@@ -352,6 +437,7 @@ function log_startup_overview(config::Dict, experiments::Vector{Dict}, names::Ve
 end
 
 function _run_single_execution(config_path::String, material_builder::Union{Function,Nothing}=nothing, setup_builder::Function=default_build_fe_setup; params_override::Dict{String,Float64}=Dict{String,Float64}(), run_kind::String="single")
+    configure_interrupt_handling!()
     state = OptimizationState()
     config = load_config(config_path)
     material_builder = resolve_material_builder(config, material_builder)
@@ -368,6 +454,7 @@ function _run_single_execution(config_path::String, material_builder::Union{Func
         params[name] = value
     end
     apply_formulas!(params, config)
+    validate_material_builder!(config, material_builder; params_override=params_override)
 
     # Startup overview (using all params as "active" names for display)
     names, x0, lower, upper = get_optimization_bounds(config)
@@ -459,8 +546,8 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
 
             err = compute_experiment_error(sim_time, sim_output, exp_config)
         catch err_obj
-            if isa(err_obj, InterruptException)
-                rethrow(err_obj)
+            if contains_interrupt_exception(err_obj)
+                throw(InterruptException())
             end
             exp_name = exp_config["_name"]
             @warn "Simulation failed during objective evaluation" experiment = exp_config["_name"] params exception = (err_obj, catch_backtrace())
@@ -469,9 +556,18 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
         errors[i] = err
     end
 
-    # Parallel execution natively queued across available CPU threads!
-    Threads.@threads for i in 1:length(experiments)
-        evaluate_experiment!(i)
+    # Parallel execution natively queued across available CPU threads.
+    try
+        if length(experiments) == 1
+            evaluate_experiment!(1)
+        elseif length(experiments) > 1
+            Threads.@threads for i in 1:length(experiments)
+                evaluate_experiment!(i)
+            end
+        end
+    catch err
+        contains_interrupt_exception(err) && throw(InterruptException())
+        rethrow(err)
     end
 
     # Re-assemble the thread-safe results array back into the expected Dictionary
@@ -513,6 +609,7 @@ end
 - contains `"best"`                                     → finds best_parameters.toml / intermediate_best.toml in subdirectories, selects the one with the lowest error, and runs with those values
 """
 function run_optimization(config_path::String, material_builder::Union{Function,Nothing}=nothing, setup_builder::Function=default_build_fe_setup; mode::String="")
+    configure_interrupt_handling!()
     state = OptimizationState()
     config = load_config(config_path)
     material_builder = resolve_material_builder(config, material_builder)
@@ -591,6 +688,8 @@ function run_optimization(config_path::String, material_builder::Union{Function,
         error("Unsupported run mode `$mode`. Supported: \"optim\" (default), \"test\"/\"init\", \"min\"/\"lower\", \"max\"/\"upper\", \"best\".")
     end
     # ── End mode dispatching ──────────────────────────────────────────────────
+
+    validate_material_builder!(config, material_builder)
 
     out_dir, start_stamp = make_run_results_dir(dirname(config_path), "optim")
     initialize_progress_log(state, out_dir, "Optimization run started config_path=$config_path start_stamp=$start_stamp")
@@ -712,6 +811,7 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     end
 
     local res = nothing
+    interrupted = false
     try
         if method == "BlackBoxOptim"
             opt_space = [(lower[i], upper[i]) for i in eachindex(names)]
@@ -743,11 +843,15 @@ function run_optimization(config_path::String, material_builder::Union{Function,
             best_error = Optim.minimum(res)
         end
     catch e
-        if isa(e, InterruptException)
+        if contains_interrupt_exception(e) || (method == "BlackBoxOptim" && is_blackboxoptim_empty_archive_error(e))
+            interrupted = true
             println("\n" * "="^80)
             println(" [!] OPTIMIZATION INTERRUPTED BY USER (Ctrl+C).")
             println("     Moving to final export with best-so-far parameters...")
             println("="^80 * "\n")
+            if is_blackboxoptim_empty_archive_error(e)
+                append_progress_log(state, "BlackBoxOptim returned an empty-archive BoundsError after interrupt. Treating it as a user interrupt.")
+            end
             append_progress_log(state, "Optimization interrupted by user. Proceeding to final export with best-so-far parameters.")
 
             best_params .= best_params_tracker
@@ -784,21 +888,26 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     # Clean up intermediate_best.toml — no longer needed after the final file is written
     snap_path = joinpath(out_dir, "intermediate_best.toml")
     isfile(snap_path) && rm(snap_path; force=true)
-    success = false
-    while !success
-        try
-            export_and_plot_results(config, experiments, best_params_dict, material_builder, setup_builder, out_dir; cached_results=best_results_tracker[], show_plot=false, partial_failed_candidates=state.partial_failed_candidates)
-            success = true
-        catch e
-            if e isa Base.IOError
-                @warn "Final export failed (file locked or busy). Please close any open files in the output directory (e.g. Excel, ParaView, Image Viewer)! Retrying in 5 seconds..."
-                sleep(5)
-            else
-                rethrow(e)
+    if interrupted && isempty(best_results_tracker[])
+        @warn "No completed candidate results are available after interrupt; skipping final result export."
+        append_progress_log(state, "Skipped final export after interrupt because no completed candidate results were available.")
+    else
+        success = false
+        while !success
+            try
+                export_and_plot_results(config, experiments, best_params_dict, material_builder, setup_builder, out_dir; cached_results=best_results_tracker[], show_plot=false, partial_failed_candidates=state.partial_failed_candidates)
+                success = true
+            catch e
+                if e isa Base.IOError
+                    @warn "Final export failed (file locked or busy). Please close any open files in the output directory (e.g. Excel, ParaView, Image Viewer)! Retrying in 5 seconds..."
+                    sleep(5)
+                else
+                    rethrow(e)
+                end
             end
         end
+        append_progress_log(state, "Exported results to out_dir=$out_dir")
     end
-    append_progress_log(state, "Exported results to out_dir=$out_dir")
 
     final_out_dir, end_stamp = finalize_run_results_dir(out_dir, "optim", start_stamp)
     state.progress_log_path = joinpath(final_out_dir, "Progress.log")

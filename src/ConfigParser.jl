@@ -53,58 +53,65 @@ const PARAMETER_HEADER_ALIASES = Dict(
     "notes" => ("notes", "note"),
 )
 
+function _param(params::Dict, names::String...)
+    for name in names
+        haskey(params, name) && return params[name]
+    end
+    error("Missing required material parameter. Expected one of: $(join(names, ", ")).")
+end
+
+function _optional_param(params::Dict, default, names::String...)
+    for name in names
+        haskey(params, name) && return params[name]
+    end
+    return default
+end
+
+function _branch_vectors(params::Dict, modulus_prefix::String, time_prefix::String; max_branches::Int=20)
+    moduli = Float64[]
+    times = Float64[]
+    for i in 1:max_branches
+        modulus_key = "$(modulus_prefix)$(i)"
+        time_key = "$(time_prefix)$(i)"
+        if haskey(params, modulus_key) && haskey(params, time_key)
+            push!(moduli, params[modulus_key])
+            push!(times, params[time_key])
+        end
+    end
+    return moduli, times
+end
+
+function _parameter_names(prefix::String, n::Int)
+    return ["$(prefix)$(i)" for i in 1:n]
+end
+
+function _ogden_parameters(params::Dict; max_terms::Int=8)
+    if haskey(params, "mu")
+        return _param(params, "mu"), _param(params, "alpha"), _param(params, "kappa")
+    end
+
+    mu = Float64[]
+    alpha = Float64[]
+    for i in 1:max_terms
+        mu_key = "mu$(i)"
+        alpha_key = "alpha$(i)"
+        if haskey(params, mu_key) && haskey(params, alpha_key)
+            push!(mu, params[mu_key])
+            push!(alpha, params[alpha_key])
+        end
+    end
+    isempty(mu) && error("Ogden requires either scalar mu/alpha or term pairs mu1/alpha1, mu2/alpha2, ...")
+    return mu, alpha, _param(params, "kappa")
+end
+
+const _DETREZ_BRANCH_PARAMS = vcat(_parameter_names("G", 20), _parameter_names("tau", 20))
+const _MOAMMM_BRANCH_PARAMS = vcat(_parameter_names("KK", 8), _parameter_names("k", 8), _parameter_names("GG", 8), _parameter_names("g", 8))
+const _OGDEN_TERM_PARAMS = vcat(_parameter_names("mu", 8), _parameter_names("alpha", 8))
+
 const MATERIAL_MODEL_REGISTRY = Dict(
-    "vevpzhaoad" => Dict(
-        "display_name" => "VEVP_Zhao_AD",
-        "known_parameters" => Set([
-            "muE", "kappa", "muVe", "muVN", "tauHat1", "tauHatN",
-            "m1", "mN", "taucut1", "taucutN", "muV",
-        ]),
-        "builder" => params -> VEVPZhaoAD(
-            params["muE"], params["kappa"], 6, 0.0, 0.0,
-            params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
-            params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"],
-        ),
-    ),
-    "vepddetrez" => Dict(
-        "display_name" => "VEPD_Detrez_AD",
-        "known_parameters" => Set([
-            "E", "nu", "R0", "Q", "b", "alpha", "beta", "N_ab", "mu_ab",
-            "G1", "tau1", "G2", "tau2", "G3", "tau3", "G4", "tau4",
-            "G5", "tau5", "G6", "tau6", "G7", "tau7", "G8", "tau8",
-            "G9", "tau9", "G10", "tau10", "G11", "tau11", "G12", "tau12",
-            "G13", "tau13", "G14", "tau14", "G15", "tau15", "G16", "tau16",
-            "G17", "tau17", "G18", "tau18", "G19", "tau19", "G20", "tau20",
-        ]),
-        "builder" => params -> begin
-            G_vec = Float64[]
-            τ_vec = Float64[]
-            # Extract all pairs dynamically from what was provided in params
-            for i in 1:20
-                G_key, tau_key = "G$i", "tau$i"
-                if haskey(params, G_key) && haskey(params, tau_key)
-                    push!(G_vec, params[G_key])
-                    push!(τ_vec, params[tau_key])
-                end
-            end
-            isempty(G_vec) && error("VEPD_Detrez_AD requires at least one complete Maxwell branch (e.g., G1 and tau1)")
-            VEPDDetrez(
-                E=params["E"],
-                ν=params["nu"],
-                R0=params["R0"],
-                Q=params["Q"],
-                b=params["b"],
-                α=params["alpha"],
-                β=params["beta"],
-                n_ab=params["N_ab"],
-                μ_ab=params["mu_ab"],
-                G=G_vec,
-                τ=τ_vec,
-            )
-        end,
-    ),
     "hooke" => Dict(
         "display_name" => "Hooke",
+        "aliases" => String[],
         "known_parameters" => Set(["E", "nu"]),
         "builder" => params -> begin
             is_2d = get(params, "is_2d", 0.0) > 0.5
@@ -118,19 +125,92 @@ const MATERIAL_MODEL_REGISTRY = Dict(
     ),
     "neohooke" => Dict(
         "display_name" => "NeoHooke",
+        "aliases" => String[],
         "known_parameters" => Set(["E", "nu"]),
         "builder" => params -> NeoHooke(params["E"], params["nu"]),
     ),
-    "vevpmustafaad" => Dict(
-        "display_name" => "VEVP_Mustafa_AD",
+    "arrudaboyce" => Dict(
+        "display_name" => "ArrudaBoyce",
+        "aliases" => ["Arruda_Boyce"],
+        "known_parameters" => Set(["mu", "kappa", "N"]),
+        "builder" => params -> ArrudaBoyce(_param(params, "mu"), _param(params, "kappa"), params["N"]),
+    ),
+    "mooneyrivlin" => Dict(
+        "display_name" => "MooneyRivlin",
+        "aliases" => ["Mooney_Rivlin"],
+        "known_parameters" => Set(["C10", "C01", "kappa"]),
+        "builder" => params -> MooneyRivlin(params["C10"], params["C01"], _param(params, "kappa")),
+    ),
+    "ogden" => Dict(
+        "display_name" => "Ogden",
+        "aliases" => String[],
+        "known_parameters" => Set(vcat(["mu", "alpha", "kappa"], _OGDEN_TERM_PARAMS)),
+        "builder" => params -> begin
+            mu, alpha, kappa = _ogden_parameters(params)
+            Ogden(mu, alpha, kappa)
+        end,
+    ),
+    "j2plasticity" => Dict(
+        "display_name" => "J2Plasticity",
+        "aliases" => ["J2_Plasticity"],
+        "known_parameters" => Set(["E", "nu", "sigma0", "H"]),
+        "builder" => params -> J2Plasticity(params["E"], params["nu"], params["sigma0"], params["H"]),
+    ),
+    "vepddetrez2010" => Dict(
+        "display_name" => "VEPD_Detrez2010",
+        "aliases" => ["VEPD_Detrez_AD", "VEPDDetrez"],
+        "known_parameters" => Set(vcat([
+            "E", "nu", "R0", "Q", "b", "alpha", "beta", "N_ab", "mu_ab",
+        ], _DETREZ_BRANCH_PARAMS)),
+        "builder" => params -> begin
+            G_vec, tau_vec = _branch_vectors(params, "G", "tau"; max_branches=20)
+            isempty(G_vec) && error("VEPD_Detrez2010 requires at least one complete Maxwell branch (e.g. G1 and tau1).")
+            VEPD_Detrez2010(
+                params["E"], params["nu"], params["R0"], params["Q"], params["b"],
+                params["alpha"], params["beta"], params["N_ab"], params["mu_ab"],
+                G_vec, tau_vec,
+            )
+        end,
+    ),
+    "vevpzhao2021ad" => Dict(
+        "display_name" => "VEVP_Zhao2021_AD",
+        "aliases" => ["VEVP_Zhao_AD", "VEVPZhaoAD"],
         "known_parameters" => Set([
+            "muE", "kappa", "NV", "beta", "alpha", "muVe", "muVN", "tauHat1", "tauHatN",
+            "m1", "mN", "taucut1", "taucutN", "muV", "dt_scale",
+        ]),
+        "builder" => params -> VEVP_Zhao2021_AD(
+            params["muE"], params["kappa"], Int(round(_optional_param(params, 6.0, "NV"))),
+            _optional_param(params, 0.0, "beta"), _optional_param(params, 0.0, "alpha"),
+            params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
+            params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"];
+            dt_scale=_optional_param(params, 1.0, "dt_scale"),
+        ),
+    ),
+    "vevpzhao2021at" => Dict(
+        "display_name" => "VEVP_Zhao2021_AT",
+        "aliases" => ["VEVP_Zhao_AT", "VEVPZhaoAT"],
+        "known_parameters" => Set([
+            "muE", "kappa", "NV", "beta", "alpha", "muVe", "muVN", "tauHat1", "tauHatN",
+            "m1", "mN", "taucut1", "taucutN", "muV", "dt_scale",
+        ]),
+        "builder" => params -> VEVP_Zhao2021_AT(
+            params["muE"], params["kappa"], Int(round(_optional_param(params, 6.0, "NV"))),
+            _optional_param(params, 0.0, "beta"), _optional_param(params, 0.0, "alpha"),
+            params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
+            params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"];
+            dt_scale=_optional_param(params, 1.0, "dt_scale"),
+        ),
+    ),
+    "vevpmoammm" => Dict(
+        "display_name" => "VEVP_MOAMMM",
+        "aliases" => ["VEVP_Mustafa_AD", "VEVPMustafaAD"],
+        "known_parameters" => Set(vcat([
             "order", "KK_inf", "GG_inf", "alpha", "nu_p", "eta", "p_exp",
             "sigmac0", "hc1", "hc2", "hcexp", "sigmat0", "ht1", "ht2", "htexp",
-            "hb0", "hb1", "hb2", "KK1", "k1", "GG1", "g1", "KK2", "k2", "GG2", "g2",
-            "KK3", "k3", "GG3", "g3", "KK4", "k4", "GG4", "g4", "KK5", "k5", "GG5", "g5",
-            "KK6", "k6", "GG6", "g6", "KK7", "k7", "GG7", "g7", "KK8", "k8", "GG8", "g8",
-        ]),
-        "builder" => params -> VEVPMustafaAD(
+            "hb0", "hb1", "hb2",
+        ], _MOAMMM_BRANCH_PARAMS)),
+        "builder" => params -> VEVP_MOAMMM(
             Int(round(params["order"])),
             params["KK_inf"], params["GG_inf"], params["alpha"], params["nu_p"], params["eta"], params["p_exp"],
             params["sigmac0"], params["hc1"], params["hc2"], params["hcexp"],
@@ -143,6 +223,7 @@ const MATERIAL_MODEL_REGISTRY = Dict(
         ),
     ),
 )
+
 
 normalize_text(x) = replace(lowercase(strip(string(x))), r"[^a-z0-9]+" => "")
 is_blank_cell(x) = ismissing(x) || (x isa AbstractString && isempty(strip(x)))
@@ -237,8 +318,13 @@ end
 function material_registry_key(sheetname::String)
     norm = normalize_text(replace(sheetname, ".jl" => ""))
     for key in keys(MATERIAL_MODEL_REGISTRY)
-        if norm == key || norm == normalize_text(get(MATERIAL_MODEL_REGISTRY[key], "display_name", key))
+        entry = MATERIAL_MODEL_REGISTRY[key]
+        if norm == key || norm == normalize_text(get(entry, "display_name", key))
             return key
+        end
+        aliases = get(entry, "aliases", String[])
+        for alias in aliases
+            norm == normalize_text(alias) && return key
         end
     end
     return nothing
