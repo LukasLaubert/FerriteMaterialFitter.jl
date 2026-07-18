@@ -344,6 +344,12 @@ function run_simulation(
     eval_id::Int=0
 )
     name = exp_config["_name"]
+    # Homogeneous single-QP driver: opt-in via `solver = qp` and only for the
+    # built-in box setup and supported load cases; otherwise fall through to FE.
+    if use_qp_solver(exp_config, setup_builder)
+        return run_qp_simulation(params, exp_config, global_model_config, material_builder;
+            return_diagnostics=return_diagnostics, penalty_mode=penalty_mode, eval_id=eval_id)
+    end
     setup_res = setup_builder(name, exp_config, global_model_config)
     grid, dh, cv, ch = setup_res[1:4]
     setup_meta = if length(setup_res) >= 5 && setup_res[5] isa Dict

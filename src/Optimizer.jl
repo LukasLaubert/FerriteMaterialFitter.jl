@@ -445,6 +445,7 @@ function _run_single_execution(config_path::String, material_builder::Union{Func
     initialize_progress_log(state, out_dir, "Single run ($run_kind) started config_path=$config_path start_stamp=$start_stamp")
 
     experiments = load_experiments_for_config(config_path, config, state)
+    calibrate_qp_solver!(experiments, config, material_builder, setup_builder, state)
 
     params = Dict{String,Float64}()
     for (name, val) in config["Parameters"]
@@ -696,6 +697,7 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     state.history_csv_path = joinpath(out_dir, "history.csv")
 
     experiments = load_experiments_for_config(config_path, config, state)
+    calibrate_qp_solver!(experiments, config, material_builder, setup_builder, state)
 
     # Startup overview
     log_startup_overview(config, experiments, names, x0, lower, upper, state)

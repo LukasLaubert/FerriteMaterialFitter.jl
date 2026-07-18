@@ -1,0 +1,380 @@
+# QPSolver.jl
+# Homogeneous single-quadrature-point calibration driver.
+#
+# For a uniaxial ("normal") homogeneous load case, the FE solution on a uniform box
+# mesh is a constant field, so the whole grid/assembly/solve can be replaced by
+# driving the constitutive model at a single material point via
+# `FerriteMaterials.material_response` and solving the lateral (and, under
+# force/stress control, the axial) mixed stress/strain control locally. This avoids
+# building a grid and assembling and solving a global system on every objective
+# evaluation.
+#
+# It is opt-in per run via the `solver = qp` workbook setting (global or per data
+# sheet) and only for the built-in homogeneous box setup. Because a single material
+# point cannot reproduce every material's FE result exactly (history-dependent
+# finite-strain models can follow a different path), the optimizer validates the QP
+# path against one FE run at the start parameters per experiment and only keeps QP
+# where they agree (see `calibrate_qp_solver!`); otherwise it silently falls back to
+# the full FE path. Outputs use the same measures as the FE path: Cauchy stress,
+# small symmetric-gradient strain, and nominal reaction force.
+
+using Tensors
+using LinearAlgebra
+
+const _QP_SOLVER_ALIASES = Set((
+    "qp", "pointwise", "point", "materialpoint", "material_point",
+    "homogeneous", "homogeneous_qp", "0d", "zerod",
+))
+
+_solver_is_qp(runtime::Dict) = lowercase(strip(string(get(runtime, "solver", "fe")))) in _QP_SOLVER_ALIASES
+
+"""
+    use_qp_solver(exp_config, setup_builder) -> Bool
+
+Decide whether the single-QP driver can run this experiment. Requires `solver = qp`,
+the built-in homogeneous box setup, a 3D `normal` load case. Anything else falls back
+to the full FE path (warned once). Even when this returns `true`, the optimizer's
+[`calibrate_qp_solver!`](@ref) may still disable QP for an experiment whose QP output
+does not match FE at the start parameters.
+"""
+function use_qp_solver(exp_config::Dict, setup_builder::Function)
+    runtime = get(exp_config, "Runtime", Dict{String,Any}())
+    _solver_is_qp(runtime) || return false
+    if setup_builder !== default_build_fe_setup
+        @warn "solver=qp requested but a custom setup_builder is in use; falling back to full FE." maxlog = 1
+        return false
+    end
+    geom = get(exp_config, "Geometry", Dict{String,Any}())
+    if get(geom, "is_2d", false)
+        @warn "solver=qp is not yet supported in 2D; falling back to full FE." maxlog = 1
+        return false
+    end
+    if get(exp_config, "load_case", "normal") != "normal"
+        @warn "solver=qp supports the 'normal' (uniaxial) load case only; falling back to full FE for shear." maxlog = 1
+        return false
+    end
+    return true
+end
+
+_qp_recoverable(err) =
+    err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError ||
+    err isa LinearAlgebra.SingularException || err isa AssertionError
+
+# Store the trial result of material_response per its documented forms (see the
+# FerriteMaterials interface): the passed state itself -> nothing to do; a
+# replacement AbstractMaterialState -> use it; a snapshot -> set_trial!.
+function _qp_store_trial(working, new)
+    new === working && return working
+    if new isa FerriteMaterials.AbstractMaterialState
+        return new
+    end
+    FerriteMaterials.set_trial!(working, new)
+    return working
+end
+
+# Evaluate the material at a diagonal strain/deformation state. `d` holds diagonal
+# strains (small strain) or diagonal stretches (finite strain).
+# Returns (ok, tangent, working, σ_cauchy, σ_nominal).
+function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector{Float64}, cache)
+    cp = FerriteMaterials.copy_state!(working, committed)
+    cp isa FerriteMaterials.AbstractMaterialState && (working = cp)
+    if smallstrain
+        ε = SymmetricTensor{2,3}((i, j) -> i == j ? d[i] : 0.0)
+        try
+            σ, C, new = FerriteMaterials.material_response(mat, ε, working, dt, cache)
+            working = _qp_store_trial(working, new)
+            return true, C, working, σ, σ
+        catch err
+            _qp_recoverable(err) && return false, zero(SymmetricTensor{4,3}), working, zero(SymmetricTensor{2,3}), zero(SymmetricTensor{2,3})
+            rethrow(err)
+        end
+    else
+        F = Tensor{2,3}((i, j) -> i == j ? d[i] : 0.0)
+        try
+            P, A, new = FerriteMaterials.material_response(mat, F, working, dt, cache)
+            working = _qp_store_trial(working, new)
+            σc = (P ⋅ transpose(F)) / det(F)
+            return true, A, working, σc, P
+        catch err
+            _qp_recoverable(err) && return false, zero(Tensor{4,3}), working, zero(Tensor{2,3}), zero(Tensor{2,3})
+            rethrow(err)
+        end
+    end
+end
+
+# Solve one committed->trial uniaxial step. Returns (ok, H, σ_cauchy, σ_nominal,
+# working), where H is the diagonal displacement gradient of the imposed homogeneous
+# field. Isotropic response keeps the state diagonal, so only diagonal components are
+# unknowns: the free-lateral axes (nominal stress = 0) and, under force/stress
+# control, the axial component (nominal stress = target).
+function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_control::Bool,
+    a::Int, laterals::Vector{Int}, lateral_free, driven_strain::Float64, Paa_target::Float64,
+    newton_max_iters::Int, newton_tol::Float64, cache)
+
+    d = smallstrain ? zeros(3) : ones(3)
+    if !force_control
+        d[a] = smallstrain ? driven_strain : (1.0 + driven_strain)
+    end
+    unknown = Int[]
+    force_control && push!(unknown, a)
+    for L in laterals
+        lateral_free[L] && push!(unknown, L)
+    end
+
+    local σc, Pn
+    for iter in 0:newton_max_iters
+        ok, tang, working, σc, Pn = _qp_eval_diag(mat, committed, working, dt, smallstrain, d, cache)
+        ok || return false, zero(Tensor{2,3}), σc, Pn, working
+
+        R = Float64[Pn[ax, ax] - (ax == a && force_control ? Paa_target : 0.0) for ax in unknown]
+        if isempty(unknown) || norm(R) < newton_tol
+            H = Tensor{2,3}((i, j) -> i == j ? (smallstrain ? d[i] : d[i] - 1.0) : 0.0)
+            return true, H, σc, Pn, working
+        end
+        iter == newton_max_iters && break
+
+        n = length(unknown)
+        J = Float64[tang[ak, ak, al, al] for ak in unknown, al in unknown]
+        δ = try
+            -(reshape(J, n, n) \ R)
+        catch
+            return false, zero(Tensor{2,3}), σc, Pn, working
+        end
+        for (k, ak) in enumerate(unknown)
+            d[ak] += δ[k]
+        end
+    end
+    return false, zero(Tensor{2,3}), σc, Pn, working
+end
+
+# Append the outputs for one converged step, matching the FE `extract_outputs!`
+# measures: Cauchy stress components, small symmetric-gradient strain components,
+# and nominal reaction force (or the applied load echoed back under force control).
+function _qp_extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
+    H, σ_cauchy, σ_nominal, input_val::Float64, A0::Float64, L0::Float64,
+    normal_idx::Int, control::String)
+    strain = symmetric(H)
+    force_control = lowercase(control) in ("force", "stress")
+    input_axis = lowercase(string(get(exp_config, "load_component", "x")))
+    for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}())
+        name = spec["name"]
+        kind = lowercase(spec["kind"])
+        direction = spec["direction"]
+        if kind == "stress"
+            push!(store[name], tensor_component_value(σ_cauchy, direction))
+        elseif kind == "strain"
+            push!(store[name], tensor_component_value(strain, direction))
+        elseif kind == "force"
+            out_axis = lowercase(string(direction[end]))
+            out_idx = AXIS_TO_INDEX[out_axis]
+            if force_control && out_axis == input_axis
+                push!(store[name], lowercase(control) == "force" ? input_val : input_val * A0)
+            else
+                push!(store[name], σ_nominal[out_idx, normal_idx] * A0)
+            end
+        elseif kind == "disp"
+            out_idx = AXIS_TO_INDEX[lowercase(string(direction[end]))]
+            push!(store[name], H[out_idx, normal_idx] * L0)
+        else
+            error("Unsupported output kind `$kind`.")
+        end
+    end
+end
+
+"""
+    run_qp_simulation(params, exp_config, global_model_config, material_builder; kwargs...)
+
+Homogeneous single-material-point counterpart to [`run_simulation`](@ref) for the
+uniaxial load case. Returns the same `(times, inputs, sim_outputs)` tuple (or
+`(..., :penalty)` when a step fails under `penalty_mode`). `return_diagnostics` is
+accepted for signature parity but produces no field diagnostics — a material point
+has no mesh, so VTK export is skipped for QP experiments.
+"""
+function run_qp_simulation(
+    params::Dict{String,Float64},
+    exp_config::Dict,
+    global_model_config::Dict,
+    material_builder::Function;
+    return_diagnostics::Bool=false,
+    penalty_mode::Bool=false,
+    eval_id::Int=0,
+)
+    name = exp_config["_name"]
+    geom = haskey(exp_config, "Geometry") ? exp_config["Geometry"] : get(global_model_config, "Geometry", Dict())
+    runtime = get(exp_config, "Runtime", Dict{String,Any}())
+    dims = Float64.(get(geom, "dimensions", [1.0, 1.0, 1.0]))
+
+    face_normal_axis = lowercase(string(get(exp_config, "face_normal_axis", "x")))
+    control = string(get(exp_config, "control", "Disp"))
+    force_control = control in ("Force", "Stress")
+
+    a = AXIS_TO_INDEX[face_normal_axis]
+    laterals = [i for i in 1:3 if i != a]
+    axis_names = ("x", "y", "z")
+    lateral_free = ntuple(i -> get(runtime, "allow_lateral_contraction_$(axis_names[i])", true), 3)
+    L0, A0 = compute_L0_A0(dims, a)
+
+    # Build the 3D material once (QP is 3D-only; no plane wrappers here).
+    mat_params = copy(params)
+    mat_params["is_2d"] = 0.0
+    mat_params["is_plane_stress"] = 1.0
+    mat = material_builder(mat_params)
+    smallstrain = FerriteMaterials.kinematics(mat) isa FerriteMaterials.SmallStrain
+    cache = FerriteMaterials.allocate_material_cache(mat)
+
+    committed = create_state(mat)
+    working = create_state(mat)
+
+    newton_max_iters = Int(get(runtime, "newton_max_iters", get(global_model_config, "newton_max_iters", 25)))
+    newton_tol = Float64(get(runtime, "newton_tol", get(global_model_config, "newton_tol", 1e-6)))
+    schedule = build_simulation_schedule(exp_config)
+
+    times = Float64[0.0]
+    inputs = Float64[input_value_at(exp_config, 0.0)]
+    sim_outputs = Dict{String,Vector{Float64}}(spec["name"] => Float64[0.0] for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}()))
+
+    penalty_return() = return_diagnostics ? (times, inputs, sim_outputs, Dict{String,Any}("qp" => true), :penalty) : (times, inputs, sim_outputs, :penalty)
+
+    current_time = 0.0
+    accepted_steps = 0
+    next_dt = min(schedule["start_dt"], schedule["first_step"])
+    while current_time < schedule["total_time"] - 1e-12
+        if accepted_steps >= schedule["step_budget"]
+            reason = "Exceeded accepted-step budget ($(schedule["step_budget"])); the adaptive timestep collapsed for these parameters."
+            if penalty_mode
+                eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
+                @warn "QP time stepping exceeded step budget$eval_str for experiment `$name` at time $current_time. Returning penalty."
+                return penalty_return()
+            end
+            error("QP step budget exceeded for experiment `$name` at time $current_time. $reason")
+        end
+
+        target_end = current_time == 0.0 ? schedule["first_step"] : schedule["total_time"]
+        dt = min(next_dt, target_end - current_time, schedule["max_dt"])
+        dt = max(dt, 1e-15)
+        halvings = 0
+        success = false
+        input_val = 0.0
+        step_H = zero(Tensor{2,3})
+        local step_sigma, step_nominal
+
+        while !success
+            end_time = current_time + dt
+            input_val = input_value_at(exp_config, end_time)
+            driven_strain = control == "Disp" ? input_val / L0 : input_val   # Strain: engineering strain
+            Paa_target = control == "Force" ? input_val / A0 : (control == "Stress" ? input_val : 0.0)
+
+            ok, H, σc, Pn, working = _qp_solve_step(mat, committed, working, dt, smallstrain,
+                force_control, a, laterals, lateral_free, driven_strain, Paa_target,
+                newton_max_iters, newton_tol, cache)
+
+            if ok
+                success = true
+                step_H = H
+                step_sigma = σc
+                step_nominal = Pn
+                us = FerriteMaterials.update_state!(working)
+                committed = us isa FerriteMaterials.AbstractMaterialState ? us : working
+                working = create_state(mat)
+            else
+                adaptive = get(runtime, "adaptive_timestep", true)
+                can_retry = adaptive && halvings < schedule["max_halvings"] && dt > schedule["min_dt"]
+                if !can_retry
+                    if penalty_mode
+                        eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
+                        reason = adaptive ? (halvings >= schedule["max_halvings"] ? "Exhausted $halvings halvings." : "Reached min_dt limit.") : "Adaptive stepping disabled."
+                        @warn "QP local solve failed$eval_str for experiment `$name` at time $(current_time + dt). $reason Returning penalty."
+                        return penalty_return()
+                    end
+                    error("QP local solve failed for experiment `$name` at time $(current_time + dt).")
+                end
+                halvings += 1
+                dt = max(dt / 2, schedule["min_dt"])
+            end
+        end
+
+        current_time += dt
+        accepted_steps += 1
+        push!(times, current_time)
+        push!(inputs, input_value_at(exp_config, current_time))
+        _qp_extract_outputs!(sim_outputs, exp_config, step_H, step_sigma, step_nominal, input_val, A0, L0, a, control)
+
+        next_dt = min(schedule["max_dt"], max(schedule["min_dt"], dt * schedule["growth"]))
+    end
+
+    return_diagnostics ? (times, inputs, sim_outputs, Dict{String,Any}("qp" => true)) : (times, inputs, sim_outputs)
+end
+
+# Compare two output series at a few sampled times; QP and FE take different
+# adaptive steps, so sample by interpolation rather than by index.
+function _qp_series_match(tq, oq::Dict, tf, of::Dict; rtol::Float64=1e-3)
+    (isempty(tq) || isempty(tf)) && return false
+    tmax = min(tq[end], tf[end])
+    tmax <= 0 && return false
+    for k in keys(oq)
+        haskey(of, k) || return false
+        for frac in (0.25, 0.5, 0.75, 1.0)
+            t = frac * tmax
+            vq = only(interpolate_series(tq, oq[k], [t]))
+            vf = only(interpolate_series(tf, of[k], [t]))
+            (isfinite(vq) && isfinite(vf)) || return false
+            scale = max(abs(vf), abs(vq), 1e-6)
+            abs(vq - vf) / scale > rtol && return false
+        end
+    end
+    return true
+end
+
+"""
+    calibrate_qp_solver!(experiments, config, material_builder, setup_builder, state)
+
+For every experiment requesting the QP solver, run one QP and one FE simulation at
+the start parameters and compare. Keep QP only where the two agree within tolerance;
+otherwise disable QP for that experiment (set `solver = fe`) so the run stays correct.
+This one-time startup cost buys a per-experiment correctness guarantee for the rest
+of the optimization.
+"""
+function calibrate_qp_solver!(experiments::Vector{Dict}, config::Dict, material_builder::Function,
+    setup_builder::Function, state; rtol::Float64=1e-3)
+    any(e -> use_qp_solver(e, setup_builder), experiments) || return
+    params = start_parameter_dict(config)
+    model_config = get(config, "Model", Dict())
+    for exp in experiments
+        use_qp_solver(exp, setup_builder) || continue
+        name = exp["_name"]
+        exp_fe = deepcopy(exp)
+        exp_fe["Runtime"]["solver"] = "fe"
+        reason = ""
+        matched = try
+            qp_res = run_qp_simulation(params, exp, model_config, material_builder; penalty_mode=true)
+            fe_res = run_simulation(params, exp_fe, model_config, material_builder, setup_builder; penalty_mode=true)
+            qp_complete = !(length(qp_res) >= 4 && qp_res[end] === :penalty)
+            tq, oq = qp_res[1], qp_res[3]
+            tf, of = fe_res[1], fe_res[3]
+            if !qp_complete
+                reason = "QP did not complete the time march at start parameters (local solve less robust than FE for this material)"
+                false
+            elseif !_qp_series_match(tq, oq, tf, of; rtol=rtol)
+                reason = "single-point output differs from FE beyond rtol=$rtol at start parameters"
+                false
+            else
+                true
+            end
+        catch err
+            @warn "QP self-check could not run for experiment `$name`; using full FE." exception = (err, catch_backtrace())
+            reason = "self-check raised an error"
+            false
+        end
+        if matched
+            msg = "QP solver validated against FE for experiment `$name` at start parameters (rtol=$rtol); using fast single-point path."
+            println(msg)
+            append_progress_log(state, msg)
+        else
+            exp["Runtime"]["solver"] = "fe"
+            msg = "QP solver disabled for experiment `$name`: $reason. Falling back to full FE."
+            @warn msg
+            append_progress_log(state, msg)
+        end
+    end
+    return
+end

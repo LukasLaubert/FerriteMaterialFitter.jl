@@ -27,4 +27,9 @@ using Printf
     @testset "2D code path" begin
         include("test_2d_path.jl")
     end
+
+    @printf("\n=== QP (single material point) solver ===\n")
+    @testset "QP solver" begin
+        include("test_qp_solver.jl")
+    end
 end
