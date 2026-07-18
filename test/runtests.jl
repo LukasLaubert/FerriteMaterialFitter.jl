@@ -32,4 +32,9 @@ using Printf
     @testset "QP solver" begin
         include("test_qp_solver.jl")
     end
+
+    @printf("\n=== Safe formula evaluator ===\n")
+    @testset "Formulas" begin
+        include("test_formulas.jl")
+    end
 end

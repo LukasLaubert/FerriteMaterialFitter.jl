@@ -788,23 +788,44 @@ function load_config(filepath::String)
     return config
 end
 
+# Operators/functions a `set by` formula may use. Formulas are arithmetic
+# expressions over other parameters; nothing else (assignment, indexing, arbitrary
+# calls) is permitted. Restricting to this whitelist and interpreting the parsed
+# expression avoids `eval`ing workbook text as code, and evaluating the parsed tree
+# directly (rather than an `eval`ed closure) removes the per-call `invokelatest`.
+const _FORMULA_ALLOWED_CALLS = Dict{Symbol,Function}(
+    :+ => (+), :- => (-), :* => (*), :/ => (/), :^ => (^), :% => (%),
+    :min => min, :max => max, :abs => abs, :sqrt => sqrt, :cbrt => cbrt,
+    :exp => exp, :log => log, :log10 => log10, :log2 => log2,
+    :sin => sin, :cos => cos, :tan => tan, :floor => floor, :ceil => ceil, :round => round,
+)
+const _FORMULA_CONSTANTS = Dict{Symbol,Float64}(:pi => Float64(pi), :π => Float64(pi))
+
+_safe_eval_formula(x::Real, params) = Float64(x)
+function _safe_eval_formula(sym::Symbol, params)
+    haskey(params, String(sym)) && return Float64(params[String(sym)])
+    haskey(_FORMULA_CONSTANTS, sym) && return _FORMULA_CONSTANTS[sym]
+    error("Unknown parameter or constant `$sym` referenced in a formula.")
+end
+function _safe_eval_formula(ex::Expr, params)
+    ex.head === :call || error("Unsupported expression `$ex` in a formula (only arithmetic over parameters is allowed).")
+    op = ex.args[1]
+    (op isa Symbol && haskey(_FORMULA_ALLOWED_CALLS, op)) || error("Operator/function `$op` is not permitted in formulas.")
+    f = _FORMULA_ALLOWED_CALLS[op]
+    return Float64(f((_safe_eval_formula(a, params) for a in @view ex.args[2:end])...))
+end
+
 function _compile_formulas!(config::Dict)
-    compiled = Dict{String,Function}()
-    params = get(config, "Parameters", Dict())
+    parsed = Dict{String,Any}()
     formulas = get(config, "Formulas", Dict())
     for (target, formula_str) in formulas
-        expr_str = formula_str
-        for key in keys(params)
-            expr_str = replace(expr_str, Regex("\\b" * key * "\\b") => "d[\"$key\"]")
-        end
         try
-            func_expr = Meta.parse("d -> " * expr_str)
-            compiled[target] = eval(func_expr)
+            parsed[target] = Meta.parse(string(formula_str))
         catch e
-            @warn "Failed to compile formula for $target. Error: $e"
+            @warn "Failed to parse formula for $target. Error: $e"
         end
     end
-    config["_compiled_formulas"] = compiled
+    config["_compiled_formulas"] = parsed
 end
 
 function get_optimization_bounds(config::Dict)
@@ -846,31 +867,25 @@ function apply_formulas!(full_params::Dict{String,Float64}, config::Dict)
     ordered_targets = [r["name"] for r in param_rows if r["type"] == "set by"]
     targets_to_evaluate = isempty(ordered_targets) ? collect(keys(get(config, "Formulas", Dict()))) : ordered_targets
 
-    if haskey(config, "_compiled_formulas")
-        for target in targets_to_evaluate
-            if haskey(config["_compiled_formulas"], target)
-                func = config["_compiled_formulas"][target]
-                try
-                    full_params[target] = Float64(Base.invokelatest(func, full_params))
-                catch e
-                    @warn "Failed to execute compiled formula for $target. Error: $e"
-                end
-            end
-        end
-    elseif haskey(config, "Formulas")
-        for target in targets_to_evaluate
-            haskey(config["Formulas"], target) || continue
-            formula_str = config["Formulas"][target]
-            expr_str = formula_str
-            for (key, val) in full_params
-                expr_str = replace(expr_str, Regex("\\b" * key * "\\b") => string(val))
-            end
+    parsed = get(config, "_compiled_formulas", nothing)
+    formulas = get(config, "Formulas", Dict())
+    for target in targets_to_evaluate
+        ex = if !isnothing(parsed) && haskey(parsed, target)
+            parsed[target]
+        elseif haskey(formulas, target)
             try
-                val = eval(Meta.parse(expr_str))
-                full_params[target] = Float64(val)
+                Meta.parse(string(formulas[target]))
             catch e
-                @warn "Failed to parse formula: $formula_str for target $target. Error: $e"
+                @warn "Failed to parse formula for $target. Error: $e"
+                continue
             end
+        else
+            continue
+        end
+        try
+            full_params[target] = _safe_eval_formula(ex, full_params)
+        catch e
+            @warn "Failed to evaluate formula for $target. Error: $e"
         end
     end
 end
