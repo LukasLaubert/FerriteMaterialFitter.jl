@@ -256,10 +256,27 @@ function compute_L0_A0(dims, normal_idx::Int)
     return L0, A0
 end
 
+# The assembler's `try_stiffness_matrix` only converts `LocalAssemblyFailure` into a
+# soft failure; other constitutive blowups on pathological optimizer candidates
+# (DomainError, singular local systems, assertion guards) are rethrown, possibly
+# wrapped in task exceptions by the threaded assembly. Unwrap and classify them here
+# so the adaptive time stepping can retry instead of crashing the optimization.
+_fe_recoverable_leaf(err) =
+    err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError ||
+    err isa LinearAlgebra.SingularException || err isa AssertionError
+
+function _fe_assembly_recoverable(err)
+    if err isa TaskFailedException
+        return isdefined(err, :task) && isdefined(err.task, :result) && _fe_assembly_recoverable(err.task.result)
+    elseif err isa CompositeException
+        return !isempty(err.exceptions) && all(_fe_assembly_recoverable, err.exceptions)
+    end
+    return _fe_recoverable_leaf(err)
+end
+
 function run_single_substep!(
     u::Vector{Float64},
-    states_old,
-    states_new,
+    fem::FerriteMaterials.GenericMaterialAssembler,
     dt::Float64,
     input_val::Float64,
     control::String,
@@ -267,16 +284,11 @@ function run_single_substep!(
     right_dofs::Vector{Int},
     L0::Float64,
     A0::Float64,
-    grid,
-    dh,
-    cv,
-    mat,
     newton_max_iters::Int,
     newton_tol::Float64,
-    K_global::SparseMatrixCSC,
-    r_global::Vector{Float64},
-    Ke_local::Matrix{Float64},
-    re_local::Vector{Float64}
+    r_ext::Vector{Float64},
+    r_newton::Vector{Float64},
+    last_r_measure::Vector{Float64}
 )
     trial_u = copy(u)
     if control == "Disp"
@@ -285,66 +297,45 @@ function run_single_substep!(
         Ferrite.update!(ch, input_val * L0)
     end
     Ferrite.apply!(trial_u, ch)
-    r_ext = zeros(ndofs(dh))
+    fill!(r_ext, 0.0)
     if control == "Force"
         r_ext[right_dofs] .= input_val / max(length(right_dofs), 1)
     elseif control == "Stress"
         r_ext[right_dofs] .= (input_val * A0) / max(length(right_dofs), 1)
     end
-
-    last_r_measure = zeros(ndofs(dh))
-    coords = getcoordinates(grid, 1)
-    ue_local = zeros(ndofs_per_cell(dh))
+    fill!(last_r_measure, 0.0)
 
     for iter in 1:newton_max_iters
-        assembler = start_assemble(K_global, r_global)
-
-        for cell_id in 1:getncells(grid)
-            getcoordinates!(coords, grid, cell_id)
-            reinit!(cv, coords)
-            c_dofs = celldofs(dh, cell_id)
-            for (i, dof) in enumerate(c_dofs)
-                ue_local[i] = trial_u[dof]
-            end
-
-            fill!(Ke_local, 0.0)
-            fill!(re_local, 0.0)
-
-            for qp in 1:getnquadpoints(cv)
-                copied_state = FerriteMaterials.copy_state!(states_new[cell_id][qp], states_old[cell_id][qp])
-                if copied_state isa FerriteMaterials.AbstractMaterialState
-                    states_new[cell_id][qp] = copied_state
-                end
-            end
-
-            try
-                FerriteMaterials._assemble_element!(Ke_local, re_local, states_new[cell_id], mat, cv, nothing, ue_local, dt)
-            catch err
-                if err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError || err isa LinearAlgebra.SingularException || err isa AssertionError
-                    return false, trial_u, deepcopy(states_old), last_r_measure
-                else
-                    rethrow(err)
-                end
-            end
-            assemble!(assembler, c_dofs, Ke_local, -re_local)
+        res = try
+            FerriteMaterials.try_stiffness_matrix(fem, trial_u; dt=dt)
+        catch err
+            _fe_assembly_recoverable(err) || rethrow(err)
+            (converged=false, K=nothing, r=nothing, error=err)
         end
-
-        r_global .+= r_ext
-        last_r_measure .= r_global
-        apply_zero!(K_global, r_global, ch)
-        norm(r_global) < newton_tol && return true, trial_u, states_new, last_r_measure
+        if !res.converged
+            FerriteMaterials.revert_states!(fem)
+            return false, trial_u, last_r_measure
+        end
+        # Newton residual r_ext - r_int; keep the pre-`apply_zero!` copy so the
+        # loaded-face entries still carry the reaction force for force extraction.
+        @. r_newton = r_ext - res.r
+        last_r_measure .= r_newton
+        apply_zero!(res.K, r_newton, ch)
+        norm(r_newton) < newton_tol && return true, trial_u, last_r_measure
         try
-            trial_u .+= solve_newton_increment(K_global, r_global)
+            trial_u .+= solve_newton_increment(res.K, r_newton)
         catch err
             if err isa DomainError || err isa LinearAlgebra.SingularException
-                return false, trial_u, deepcopy(states_old), last_r_measure
+                FerriteMaterials.revert_states!(fem)
+                return false, trial_u, last_r_measure
             else
                 rethrow(err)
             end
         end
         Ferrite.apply!(trial_u, ch)
     end
-    return false, trial_u, deepcopy(states_old), last_r_measure
+    FerriteMaterials.revert_states!(fem)
+    return false, trial_u, last_r_measure
 end
 
 function run_simulation(
@@ -408,7 +399,27 @@ function run_simulation(
 
     mat = material_builder(mat_params)
     n_qp = getnquadpoints(cv)
-    states_old = [[create_state(mat) for _ in 1:n_qp] for _ in 1:getncells(grid)]
+
+    # --- Assembler-backed Newton loop (FerriteMaterials owns K/r/states) ---
+    # Match the quadrature rule the setup's CellValues use (order + 1) so the
+    # assembler's per-QP states align with the post-processing loops below.
+    quad_order = Int(get(geom, "interpolation_order", 1)) + 1
+    fem = FerriteMaterials.create_assembler(mat, dh, ch; quadrature_order=quad_order)
+    fem_nqp = fem._sdh_nqp[fem._sdh_cell_to_sdh[1]]
+    fem_nqp == n_qp || error("Assembler quadrature ($(fem_nqp) points) does not match the setup CellValues ($(n_qp) points); check interpolation_order/quadrature consistency.")
+    # Linear materials (`is_linear`) carry no state in the assembler; the
+    # post-processing stress/strain loops still need one per quadrature point.
+    for cell_id in 1:getncells(grid)
+        if !isassigned(fem.states, cell_id)
+            fem.states[cell_id] = FerriteMaterials.AbstractMaterialState[create_state(mat) for _ in 1:n_qp]
+        end
+    end
+    states_old = fem.states   # alias kept for the diagnostics/postprocessing names below
+    r_ext = zeros(ndofs(dh))
+    r_newton = zeros(ndofs(dh))
+    r_measure = zeros(ndofs(dh))
+    # ----------------------------------------------------------------------
+
     u = zeros(ndofs(dh))
     control = get(exp_config, "control", "Disp")
     newton_max_iters = Int(get(runtime, "newton_max_iters", get(global_model_config, "newton_max_iters", 25)))
@@ -429,14 +440,6 @@ function run_simulation(
     last_dt = 0.0
     history = Vector{Dict{String,Any}}()
     return_diagnostics && push!(history, Dict("time" => 0.0, "u" => copy(u), "force_vector" => copy(last_force_vector), "states_old" => deepcopy(states_old), "dt" => 0.0))
-
-    # --- Pre-allocate for high-performance Newton Loop ---
-    K_global = allocate_matrix(dh)
-    r_global = zeros(ndofs(dh))
-    Ke_local = zeros(ndofs_per_cell(dh), ndofs_per_cell(dh))
-    re_local = zeros(ndofs_per_cell(dh))
-    states_new = [[create_state(mat) for _ in 1:n_qp] for _ in 1:getncells(grid)]
-    # -----------------------------------------------------
 
     build_diagnostics = function (; failed_at_time=nothing, failure_reason=nothing)
         diagnostics = Dict{String,Any}(
@@ -491,13 +494,11 @@ function run_simulation(
         while !success
             end_time = current_time + dt
             input_val = input_value_at(exp_config, end_time)
-            substep = run_single_substep!(u, states_old, states_new, dt, input_val, control, ch, right_dofs, L0, A0, grid, dh, cv, mat, newton_max_iters, newton_tol, K_global, r_global, Ke_local, re_local)
+            substep = run_single_substep!(u, fem, dt, input_val, control, ch, right_dofs, L0, A0, newton_max_iters, newton_tol, r_ext, r_newton, r_measure)
             success = substep[1]
             if success
                 committed_u = substep[2]
-                committed_r = substep[4]
-                # Swap buffer pointers so that we don't need to copy states over
-                states_old, states_new = states_new, states_old
+                committed_r = substep[3]
                 next_dt = accept_step!(controller, dt)
             else
                 adaptive = get(runtime, "adaptive_timestep", true)
@@ -527,14 +528,8 @@ function run_simulation(
             end
         end
 
-        for cell_id in 1:getncells(grid), qp in 1:n_qp
-            # Note: states_old now holds the newly converged states because of the swap above.
-            # Some state APIs mutate in place, while immutable states return a replacement.
-            updated_state = FerriteMaterials.update_state!(states_old[cell_id][qp])
-            if updated_state isa FerriteMaterials.AbstractMaterialState
-                states_old[cell_id][qp] = updated_state
-            end
-        end
+        # Commit the converged trial states (trial -> previous) via the assembler.
+        FerriteMaterials.update_states!(fem)
         u .= committed_u
         last_force_vector .= committed_r
         current_time += dt
