@@ -48,7 +48,9 @@ Recognized canonical keys (with their accepted aliases) live in
 | `max_timestep` | `maximum_timestep`, `max_dt` | `nothing` |
 | `min_timestep` | `minimum_timestep`, `min_dt` | `1e-6` |
 | `max_halvings` | `max_substep_halvings`, `max dt halvings` | `12` |
+| `max_sim_steps` | `max_simsteps`, `step_budget`, `max steps` | `max(1000, 25 * num_simsteps)` |
 | `timestep_increase_factor` | `dt_increase_factor`, `timestep growth factor` | `1.1` |
+| `solver` | `solver_mode`, `simulation_mode`, `driver` | `fe` |
 | `newton_max_iters` | `newton_iterations` | `25` |
 | `newton_tol` | `newton_tolerance` | `1e-6` |
 | `error_factor` | `value_error_factor`, `global_error_factor` | `1.0` |
@@ -74,23 +76,55 @@ Recognized canonical keys (with their accepted aliases) live in
 ### `boundary_handling` keyword
 
 The keyword controls how the support face of the loaded specimen is
-constrained, and only matters for the `simple_shear` and `shear` load cases
-(matters less for normal tension, which gets a single clamped face by
-default). Two values are recognized; the parser also accepts many aliases
-(see `parse_boundary_handling` in `src/ConfigParser.jl:351`):
+constrained. Two values are recognized; the parser also accepts many aliases
+(see `parse_boundary_handling` in `src/ConfigParser.jl`):
 
 | Value | Aliases | What it does |
 |-------|---------|--------------|
-| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | The support face is mostly free in the load direction. Only enough corner DOFs are anchored to remove rigid-body modes (a cantilever-style setup). |
-| `full_clamp` | `full`, `legacy`, `clamp`, `clamped`, `face`, `faces`, `fullface`, `fullside` | The support face is fully clamped in every direction. The loaded face is then translated rigidly. This is the closer-to-idealized "true" simple-shear. |
+| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | **Statically determinate** support: the support face is free to contract laterally, and only the minimal set of corner DOFs needed to remove rigid-body translation and rotation is anchored. This imposes no spurious constraint, so a homogeneous load case produces the theoretically homogeneous stress state (zero lateral stress in uniaxial tension). This is the mechanics-standard treatment for material-parameter calibration and the default. |
+| `full_clamp` | `full`, `legacy`, `clamp`, `clamped`, `face`, `faces`, `fullface`, `fullside` | **Statically indeterminate** legacy support: the support face is fully clamped in every direction (and the loaded face translated rigidly). Clamping suppresses lateral contraction at the face, which introduces spurious lateral stress / Poisson "locking" in a boundary layer near the clamp. Use it only when the physical test really glued or clamped the specimen face and that structural effect is part of the data. |
 
-`minimal_anchor` is the default and matches the textbook "minimal" end-shear
-treatment; `full_clamp` removes the cantilever-bending artifact and is the
-recommended choice when the test data corresponds to a fully-clamped
-specimen. The same option can be set per-experiment by adding a
-`boundary_handling` key on the experiment sheet's local config block (the
-config sheet's `Tab-overwritable` column controls whether per-experiment
-overrides are allowed for a given key).
+`minimal_anchor` is the default: for calibrating material parameters from
+nominally homogeneous tests it is the correct choice, because the clamping
+artifact of `full_clamp` would otherwise be fitted into the material
+parameters. Choose `full_clamp` deliberately, per experiment, when the
+boundary-layer effect is genuinely present in the measured data. The same
+option can be set per-experiment by adding a `boundary_handling` key on the
+experiment sheet's local config block (the config sheet's
+`Tab-overwritable` column controls whether per-experiment overrides are
+allowed for a given key).
+
+For perfectly homogeneous load cases there is also a way to sidestep the
+boundary-condition question entirely: the single-material-point solver
+(`solver = qp`, next section) imposes the exact target state with no
+boundary at all.
+
+### `solver` keyword
+
+| Value | Aliases | What it does |
+|-------|---------|--------------|
+| `fe` | (default) | Full finite-element simulation of the specimen. |
+| `qp` | `pointwise`, `point`, `material_point`, `homogeneous`, `0d` | Homogeneous single-material-point driver: for a uniaxial (`normal`) load case on the built-in box setup, the constitutive model is driven at one quadrature point and the lateral/mixed stress-strain control is solved locally — no grid, assembly, or global solve per objective evaluation. |
+
+The QP path reports the same output measures as the FE path (Cauchy stress,
+small symmetric-gradient strain, nominal reaction force), so results are
+directly comparable. It is guarded two ways: (a) it only engages for 3D
+`normal` load cases on the default box setup (anything else falls back to
+FE with a warning), and (b) at startup the Fitter runs one QP and one FE
+simulation per experiment at the start parameters and keeps QP only where
+the two agree (`calibrate_qp_solver!`); otherwise that experiment silently
+uses full FE. QP experiments produce no VTK field output (a material point
+has no mesh).
+
+### `max_sim_steps` budget
+
+Upper bound on the number of *accepted* adaptive timesteps per simulation
+(default `max(1000, 25 * num_simsteps)`). During optimization, pathological
+parameter candidates can make the adaptive timestep collapse and the
+simulation grind through millions of tiny steps; the budget converts that
+into a fast penalty so the optimizer moves on. Raise it only if a
+legitimate simulation really needs more resolved steps than the default
+allows.
 
 ### Lateral-contraction flags
 
