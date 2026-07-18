@@ -106,12 +106,17 @@ end
 # working), where H is the diagonal displacement gradient of the imposed homogeneous
 # field. Isotropic response keeps the state diagonal, so only diagonal components are
 # unknowns: the free-lateral axes (nominal stress = 0) and, under force/stress
-# control, the axial component (nominal stress = target).
+# control, the axial component (nominal stress = target). `d_guess` warm-starts the
+# Newton from the previous accepted step's solution (matching the FE global Newton,
+# which continues from the previous converged field); without it the iteration
+# restarts from the undeformed state every step and dies at large strain on
+# softening materials.
 function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_control::Bool,
     a::Int, laterals::Vector{Int}, lateral_free, driven_strain::Float64, Paa_target::Float64,
-    newton_max_iters::Int, newton_tol::Float64, cache)
+    newton_max_iters::Int, newton_tol::Float64, cache; d_guess::Union{Nothing,Vector{Float64}}=nothing)
 
     d = smallstrain ? zeros(3) : ones(3)
+    d_guess === nothing || copyto!(d, d_guess)
     if !force_control
         d[a] = smallstrain ? driven_strain : (1.0 + driven_strain)
     end
@@ -121,17 +126,17 @@ function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_co
         lateral_free[L] && push!(unknown, L)
     end
 
-    local σc, Pn
-    for iter in 0:newton_max_iters
-        ok, tang, working, σc, Pn = _qp_eval_diag(mat, committed, working, dt, smallstrain, d, cache)
-        ok || return false, zero(Tensor{2,3}), σc, Pn, working
+    residual(P) = Float64[P[ax, ax] - (ax == a && force_control ? Paa_target : 0.0) for ax in unknown]
+    grad_of(dvec) = Tensor{2,3}((i, j) -> i == j ? (smallstrain ? dvec[i] : dvec[i] - 1.0) : 0.0)
 
-        R = Float64[Pn[ax, ax] - (ax == a && force_control ? Paa_target : 0.0) for ax in unknown]
+    ok, tang, working, σc, Pn = _qp_eval_diag(mat, committed, working, dt, smallstrain, d, cache)
+    ok || return false, zero(Tensor{2,3}), σc, Pn, working
+
+    for _ in 1:newton_max_iters
+        R = residual(Pn)
         if isempty(unknown) || norm(R) < newton_tol
-            H = Tensor{2,3}((i, j) -> i == j ? (smallstrain ? d[i] : d[i] - 1.0) : 0.0)
-            return true, H, σc, Pn, working
+            return true, grad_of(d), σc, Pn, working
         end
-        iter == newton_max_iters && break
 
         n = length(unknown)
         J = Float64[tang[ak, ak, al, al] for ak in unknown, al in unknown]
@@ -140,9 +145,38 @@ function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_co
         catch
             return false, zero(Tensor{2,3}), σc, Pn, working
         end
-        for (k, ak) in enumerate(unknown)
-            d[ak] += δ[k]
+
+        # Damped update with backtracking line search: keep finite-strain stretches
+        # positive, and only accept an update that reduces the residual (or already
+        # meets the tolerance) — plain full steps overshoot on softening branches.
+        λ = 1.0
+        if !smallstrain
+            for (k, ak) in enumerate(unknown)
+                while λ > 1e-8 && d[ak] + λ * δ[k] < 0.05
+                    λ /= 2
+                end
+            end
         end
+        Rnorm = norm(R)
+        accepted = false
+        for _ in 0:8
+            d_trial = copy(d)
+            for (k, ak) in enumerate(unknown)
+                d_trial[ak] += λ * δ[k]
+            end
+            ok, tang_t, working, σc_t, Pn_t = _qp_eval_diag(mat, committed, working, dt, smallstrain, d_trial, cache)
+            if ok
+                Rt = norm(residual(Pn_t))
+                if Rt < Rnorm || Rt < newton_tol
+                    d = d_trial
+                    tang, σc, Pn = tang_t, σc_t, Pn_t
+                    accepted = true
+                    break
+                end
+            end
+            λ /= 2
+        end
+        accepted || return false, zero(Tensor{2,3}), σc, Pn, working
     end
     return false, zero(Tensor{2,3}), σc, Pn, working
 end
@@ -239,6 +273,7 @@ function run_qp_simulation(
     current_time = 0.0
     accepted_steps = 0
     next_dt = min(schedule["start_dt"], schedule["first_step"])
+    d_prev = nothing   # previous accepted diagonal solution; warm-starts the local Newton
     while current_time < schedule["total_time"] - 1e-12
         if accepted_steps >= schedule["step_budget"]
             reason = "Exceeded accepted-step budget ($(schedule["step_budget"])); the adaptive timestep collapsed for these parameters."
@@ -266,13 +301,14 @@ function run_qp_simulation(
 
             ok, H, σc, Pn, working = _qp_solve_step(mat, committed, working, dt, smallstrain,
                 force_control, a, laterals, lateral_free, driven_strain, Paa_target,
-                newton_max_iters, newton_tol, cache)
+                newton_max_iters, newton_tol, cache; d_guess=d_prev)
 
             if ok
                 success = true
                 step_H = H
                 step_sigma = σc
                 step_nominal = Pn
+                d_prev = Float64[H[i, i] + (smallstrain ? 0.0 : 1.0) for i in 1:3]
                 us = FerriteMaterials.update_state!(working)
                 committed = us isa FerriteMaterials.AbstractMaterialState ? us : working
                 working = create_state(mat)
