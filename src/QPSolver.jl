@@ -26,7 +26,21 @@ const _QP_SOLVER_ALIASES = Set((
     "homogeneous", "homogeneous_qp", "0d", "zerod",
 ))
 
-_solver_is_qp(runtime::Dict) = lowercase(strip(string(get(runtime, "solver", "fe")))) in _QP_SOLVER_ALIASES
+# Third solver mode: single-point fitting cross-validated against full FE — per
+# experiment at the start parameters (with fallback to FE on mismatch, see
+# `calibrate_qp_solver!`) and once more at the final best-fit parameters
+# (`final_check_qp_solver`). Plain `qp` skips both checks and trusts the user.
+const _QP_CHECKED_ALIASES = Set((
+    "qp_checked", "qpchecked", "qp_check", "qpcheck", "checked",
+    "qp_validated", "qpvalidated", "validated", "qp_fe", "qpfe", "qp+check",
+))
+
+# Normalize like the rest of the workbook parsing: case-insensitive and tolerant
+# of space/hyphen vs underscore (`QP Checked` == `qp_checked`).
+_solver_value(runtime::Dict) =
+    replace(lowercase(strip(string(get(runtime, "solver", "fe")))), r"[\s\-]+" => "_")
+_solver_is_qp_checked(runtime::Dict) = _solver_value(runtime) in _QP_CHECKED_ALIASES
+_solver_is_qp(runtime::Dict) = _solver_value(runtime) in _QP_SOLVER_ALIASES || _solver_is_qp_checked(runtime)
 
 """
     use_qp_solver(exp_config, setup_builder) -> Bool
@@ -369,18 +383,22 @@ end
 """
     calibrate_qp_solver!(experiments, config, material_builder, setup_builder, state)
 
-For every experiment requesting the QP solver, run one QP and one FE simulation at
-the start parameters and compare. Keep QP only where the two agree within tolerance;
-otherwise disable QP for that experiment (set `solver = fe`) so the run stays correct.
-This one-time startup cost buys a per-experiment correctness guarantee for the rest
-of the optimization.
+For every experiment requesting the **checked** QP mode (`solver = qp_checked`), run
+one QP and one FE simulation at the start parameters and compare. Keep QP only where
+the two agree within tolerance; otherwise disable QP for that experiment (set
+`solver = fe`) so the run stays correct. This one-time startup cost buys a
+per-experiment correctness guarantee for the rest of the optimization; the loop is
+closed at the optimum by [`final_check_qp_solver`](@ref). Experiments requesting
+plain `solver = qp` are trusted as-is and skip this validation.
 """
 function calibrate_qp_solver!(experiments::Vector{Dict}, config::Dict, material_builder::Function,
     setup_builder::Function, state; rtol::Float64=1e-3)
-    any(e -> use_qp_solver(e, setup_builder), experiments) || return
+    checked(e) = _solver_is_qp_checked(get(e, "Runtime", Dict{String,Any}()))
+    any(e -> checked(e) && use_qp_solver(e, setup_builder), experiments) || return
     params = start_parameter_dict(config)
     model_config = get(config, "Model", Dict())
     for exp in experiments
+        checked(exp) || continue
         use_qp_solver(exp, setup_builder) || continue
         name = exp["_name"]
         exp_fe = deepcopy(exp)
@@ -415,6 +433,48 @@ function calibrate_qp_solver!(experiments::Vector{Dict}, config::Dict, material_
             msg = "QP solver disabled for experiment `$name`: $reason. Falling back to full FE."
             @warn msg
             append_progress_log(state, msg)
+        end
+    end
+    return
+end
+
+"""
+    final_check_qp_solver(experiments, config, material_builder, setup_builder, state, best_params)
+
+For every experiment that ran on the checked QP mode (`solver = qp_checked`), re-run
+QP and FE once at the final best-fit parameters and report whether the single-point
+result still matches the full FE solution there. [`calibrate_qp_solver!`](@ref)
+validates at the start parameters; this closes the loop at the optimum, where it
+matters. A mismatch does not alter the results — it is loudly reported so the fit
+can be re-run with `solver = fe` if needed.
+"""
+function final_check_qp_solver(experiments::Vector{Dict}, config::Dict, material_builder::Function,
+    setup_builder::Function, state, best_params::Dict{String,Float64}; rtol::Float64=1e-3)
+    model_config = get(config, "Model", Dict())
+    for exp in experiments
+        _solver_is_qp_checked(get(exp, "Runtime", Dict{String,Any}())) || continue
+        use_qp_solver(exp, setup_builder) || continue
+        name = exp["_name"]
+        try
+            exp_fe = deepcopy(exp)
+            exp_fe["Runtime"]["solver"] = "fe"
+            qp_res = run_qp_simulation(best_params, exp, model_config, material_builder; penalty_mode=true)
+            fe_res = run_simulation(best_params, exp_fe, model_config, material_builder, setup_builder; penalty_mode=true)
+            qp_ok = qp_res[end] !== :penalty
+            fe_ok = fe_res[end] !== :penalty
+            matched = qp_ok && fe_ok && _qp_series_match(qp_res[1], qp_res[3], fe_res[1], fe_res[3]; rtol=rtol)
+            if matched
+                msg = "QP final check passed for experiment `$name`: single-point result matches full FE at the best-fit parameters (rtol=$rtol)."
+                println(msg)
+                append_progress_log(state, msg)
+            else
+                msg = "QP final check FAILED for experiment `$name`: single-point result deviates from full FE at the best-fit parameters (rtol=$rtol). Treat the fitted parameters with care and consider re-running with solver=fe."
+                @warn msg
+                append_progress_log(state, msg)
+            end
+        catch err
+            @warn "QP final check could not run for experiment `$name`." exception = (err, catch_backtrace())
+            append_progress_log(state, "QP final check errored for experiment `$name`: $err")
         end
     end
     return

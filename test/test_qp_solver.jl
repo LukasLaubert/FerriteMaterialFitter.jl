@@ -110,3 +110,35 @@ end
         @test qp ≈ fe rtol = 1e-6
     end
 end
+
+@testset "solver modes: fe / qp / qp_checked" begin
+    FMF = FerriteMaterialFitter
+    rt(s) = Dict{String,Any}("solver" => s)
+    @test !FMF._solver_is_qp(rt("fe"))
+    @test FMF._solver_is_qp(rt("qp")) && !FMF._solver_is_qp_checked(rt("qp"))
+    @test FMF._solver_is_qp(rt("qp_checked")) && FMF._solver_is_qp_checked(rt("qp_checked"))
+    @test FMF._solver_is_qp_checked(rt("QP Checked"))   # fuzzy: case/whitespace
+
+    base = (load_case="normal", control="Strain", peak=STRAIN_NORM, input_kind="Strain",
+            face_normal_axis="x", load_component="x", output_direction="X",
+            output_kind="Stress", output_label="X")
+    config = Dict{String,Any}(
+        "Parameters" => Dict{String,Any}("E" => Dict("start" => E), "nu" => Dict("start" => nu)),
+        "Model" => Dict{String,Any}("Geometry" => Dict{String,Any}()),
+    )
+    state = FMF.OptimizationState()
+
+    # Plain `qp` is trusted: the startup calibration must not touch it.
+    exps = Dict[qp_exp(; base..., solver="qp")]
+    FMF.calibrate_qp_solver!(exps, config, qp_material_builder, default_build_fe_setup, state)
+    @test exps[1]["Runtime"]["solver"] == "qp"
+
+    # `qp_checked` is validated and (matching for Hooke) kept on the QP path.
+    exps = Dict[qp_exp(; base..., solver="qp_checked")]
+    FMF.calibrate_qp_solver!(exps, config, qp_material_builder, default_build_fe_setup, state)
+    @test exps[1]["Runtime"]["solver"] == "qp_checked"
+
+    # The final check runs cleanly at given best-fit parameters for a matching case.
+    FMF.final_check_qp_solver(exps, config, qp_material_builder, default_build_fe_setup, state, params_hooke())
+    @test exps[1]["Runtime"]["solver"] == "qp_checked"   # reporting only, never rewrites
+end

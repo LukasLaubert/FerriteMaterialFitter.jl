@@ -882,6 +882,9 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     end
     apply_formulas!(best_params_dict, config)
 
+    # Checked QP mode: verify the single-point path against full FE at the optimum.
+    final_check_qp_solver(experiments, config, material_builder, setup_builder, state, best_params_dict)
+
     best_params_path = joinpath(out_dir, "best_parameters.toml")
     save_best_params(state, best_params_path, best_params_dict, best_error, config)
     println("Saved best parameters to ", best_params_path)

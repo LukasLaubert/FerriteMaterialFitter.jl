@@ -104,17 +104,16 @@ boundary at all.
 | Value | Aliases | What it does |
 |-------|---------|--------------|
 | `fe` | (default) | Full finite-element simulation of the specimen. |
-| `qp` | `pointwise`, `point`, `material_point`, `homogeneous`, `0d` | Homogeneous single-material-point driver: for a uniaxial (`normal`) load case on the built-in box setup, the constitutive model is driven at one quadrature point and the lateral/mixed stress-strain control is solved locally — no grid, assembly, or global solve per objective evaluation. |
+| `qp` | `pointwise`, `point`, `material_point`, `homogeneous`, `0d` | Homogeneous single-material-point driver: for a uniaxial (`normal`) load case on the built-in box setup, the constitutive model is driven at one quadrature point and the lateral/mixed stress-strain control is solved locally — no grid, assembly, or global solve per objective evaluation. No FE cross-checks are run; you assert the load case is homogeneous. |
+| `qp_checked` | `qp_check`, `checked`, `qp_validated`, `validated`, `qp_fe` | Same single-point driver, but cross-validated against full FE twice: at startup per experiment at the start parameters (a mismatch silently falls that experiment back to FE, `calibrate_qp_solver!`), and once more at the final best-fit parameters (a mismatch is loudly reported, `final_check_qp_solver`). |
 
 The QP path reports the same output measures as the FE path (Cauchy stress,
 small symmetric-gradient strain, nominal reaction force), so results are
-directly comparable. It is guarded two ways: (a) it only engages for 3D
-`normal` load cases on the default box setup (anything else falls back to
-FE with a warning), and (b) at startup the Fitter runs one QP and one FE
-simulation per experiment at the start parameters and keeps QP only where
-the two agree (`calibrate_qp_solver!`); otherwise that experiment silently
-uses full FE. QP experiments produce no VTK field output (a material point
-has no mesh).
+directly comparable. Both QP modes are hard-gated: they only engage for 3D
+`normal` load cases on the default box setup — anything else falls back to
+FE with a warning. QP experiments produce no VTK field output (a material
+point has no mesh). Use `qp_checked` unless the startup FE reference runs
+are themselves prohibitively expensive.
 
 ### `max_sim_steps` budget
 
