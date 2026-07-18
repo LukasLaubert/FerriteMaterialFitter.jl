@@ -235,6 +235,7 @@ function run_qp_simulation(
 
     penalty_return() = return_diagnostics ? (times, inputs, sim_outputs, Dict{String,Any}("qp" => true), :penalty) : (times, inputs, sim_outputs, :penalty)
 
+    controller = build_timestep_controller(schedule)
     current_time = 0.0
     accepted_steps = 0
     next_dt = min(schedule["start_dt"], schedule["first_step"])
@@ -252,7 +253,6 @@ function run_qp_simulation(
         target_end = current_time == 0.0 ? schedule["first_step"] : schedule["total_time"]
         dt = min(next_dt, target_end - current_time, schedule["max_dt"])
         dt = max(dt, 1e-15)
-        halvings = 0
         success = false
         input_val = 0.0
         step_H = zero(Tensor{2,3})
@@ -276,20 +276,27 @@ function run_qp_simulation(
                 us = FerriteMaterials.update_state!(working)
                 committed = us isa FerriteMaterials.AbstractMaterialState ? us : working
                 working = create_state(mat)
+                next_dt = accept_step!(controller, dt)
             else
                 adaptive = get(runtime, "adaptive_timestep", true)
-                can_retry = adaptive && halvings < schedule["max_halvings"] && dt > schedule["min_dt"]
-                if !can_retry
+                dt_next = nothing
+                if adaptive
+                    try
+                        dt_next = reject_step!(controller, dt)
+                    catch e
+                        e isa TimeStepControllerExhausted || rethrow(e)
+                    end
+                end
+                if isnothing(dt_next)
                     if penalty_mode
                         eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
-                        reason = adaptive ? (halvings >= schedule["max_halvings"] ? "Exhausted $halvings halvings." : "Reached min_dt limit.") : "Adaptive stepping disabled."
+                        reason = adaptive ? "Adaptive time-step controller exhausted." : "Adaptive stepping disabled."
                         @warn "QP local solve failed$eval_str for experiment `$name` at time $(current_time + dt). $reason Returning penalty."
                         return penalty_return()
                     end
                     error("QP local solve failed for experiment `$name` at time $(current_time + dt).")
                 end
-                halvings += 1
-                dt = max(dt / 2, schedule["min_dt"])
+                dt = dt_next
             end
         end
 
@@ -298,8 +305,6 @@ function run_qp_simulation(
         push!(times, current_time)
         push!(inputs, input_value_at(exp_config, current_time))
         _qp_extract_outputs!(sim_outputs, exp_config, step_H, step_sigma, step_nominal, input_val, A0, L0, a, control)
-
-        next_dt = min(schedule["max_dt"], max(schedule["min_dt"], dt * schedule["growth"]))
     end
 
     return_diagnostics ? (times, inputs, sim_outputs, Dict{String,Any}("qp" => true)) : (times, inputs, sim_outputs)

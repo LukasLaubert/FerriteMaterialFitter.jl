@@ -74,6 +74,20 @@ function build_simulation_schedule(exp_conf::Dict)
     )
 end
 
+# Adaptive time-step policy shared by the FE and QP drivers. `shrink=0.5` reproduces
+# the previous halving-on-failure behaviour; `grow`, `dt_min`, `dt_max`, and the
+# consecutive-rejection budget map onto `timestep_increase_factor`, `min_timestep`,
+# `max_timestep`, and `max_halvings`.
+function build_timestep_controller(schedule::Dict)
+    return TimeStepController(;
+        dt_min=schedule["min_dt"],
+        dt_max=schedule["max_dt"],
+        shrink=0.5,
+        grow=max(1.0, Float64(schedule["growth"])),
+        max_rejections=schedule["max_halvings"],
+    )
+end
+
 # Function barriers to force specialization on the exact `state` struct type per element.
 # This eliminates all runtime reflection (`hasproperty`) overhead or boxing inside the deep quadrature loops!
 @inline function _get_out_stress(sigma, mat, state, is_plane_strain::Bool, nu_val::T) where T
@@ -448,6 +462,7 @@ function run_simulation(
         return diagnostics
     end
 
+    controller = build_timestep_controller(schedule)
     current_time = 0.0
     accepted_steps = 0
     next_dt = min(schedule["start_dt"], schedule["first_step"])
@@ -468,7 +483,6 @@ function run_simulation(
         target_end = current_time == 0.0 ? schedule["first_step"] : schedule["total_time"]
         dt = min(next_dt, target_end - current_time, schedule["max_dt"])
         dt = max(dt, 1e-15)  # prevent zero dt
-        halvings = 0
         success = false
         committed_u = copy(u)
         committed_r = copy(last_force_vector)
@@ -484,13 +498,21 @@ function run_simulation(
                 committed_r = substep[4]
                 # Swap buffer pointers so that we don't need to copy states over
                 states_old, states_new = states_new, states_old
+                next_dt = accept_step!(controller, dt)
             else
                 adaptive = get(runtime, "adaptive_timestep", true)
-                can_retry = adaptive && halvings < schedule["max_halvings"] && dt > schedule["min_dt"]
-                if !can_retry
+                dt_next = nothing
+                if adaptive
+                    try
+                        dt_next = reject_step!(controller, dt)
+                    catch e
+                        e isa TimeStepControllerExhausted || rethrow(e)
+                    end
+                end
+                if isnothing(dt_next)
+                    reason = adaptive ? "Adaptive time-step controller exhausted (reached min_dt or max_halvings)." : "Adaptive stepping disabled."
                     if penalty_mode
                         eval_str = eval_id > 0 ? " [Eval $eval_id]" : ""
-                        reason = adaptive ? (halvings >= schedule["max_halvings"] ? "Exhausted $halvings halvings." : "Reached min_dt limit ($(schedule["min_dt"])).") : "Adaptive stepping disabled."
                         @warn "Time stepping failed$eval_str for experiment `$name` at time $(current_time + dt). $reason Returning penalty."
                         if return_diagnostics
                             diagnostics = build_diagnostics(failed_at_time=current_time + dt, failure_reason=reason)
@@ -498,12 +520,10 @@ function run_simulation(
                         end
                         return times, inputs, sim_outputs_dict, :penalty
                     else
-                        reason = adaptive ? "Exhausted $halvings halvings or reached min_dt." : "Adaptive stepping disabled."
                         error("Newton convergence failed for experiment `$name` at time $(current_time + dt). $reason")
                     end
                 end
-                halvings += 1
-                dt = max(dt / 2, schedule["min_dt"])
+                dt = dt_next
             end
         end
 
@@ -527,8 +547,6 @@ function run_simulation(
         extract_outputs!(sim_outputs_dict, exp_config, setup_meta, u, last_force_vector, input_val, A0, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
 
         return_diagnostics && push!(history, Dict("time" => current_time, "u" => copy(u), "force_vector" => copy(last_force_vector), "states_old" => deepcopy(states_old), "dt" => dt))
-        # Gradual regrowth: increase dt by growth factor, capped at max_dt
-        next_dt = min(schedule["max_dt"], max(schedule["min_dt"], dt * schedule["growth"]))
     end
 
     sim_output_final = sim_outputs_dict
