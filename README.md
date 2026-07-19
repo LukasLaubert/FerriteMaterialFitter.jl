@@ -220,7 +220,11 @@ options, this contains:
   last step only.
 
 A Ctrl+C during the optimization gracefully stops the loop and exports the
-best-so-far results.
+best-so-far results. In multithreaded runs (`julia -t ...`) Ctrl+C delivery is
+unreliable at the language level and can kill the process instead; the robust
+alternative is the stop file: create a file named `STOP` inside the run's
+results directory (the path is printed at startup) and the run ends through
+the same graceful best-so-far export.
 
 ## Project layout
 

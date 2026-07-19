@@ -118,7 +118,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     element_type = parse_element_type_value(get(geom_config, "element_type", "hypercube"))
     concrete_element_type = concrete_element_type_name(element_type, is_2d)
 
-    local grid, dh, cv
+    local grid, dh, cv, fv
     if is_2d
         local_nels = (nels[kept_axes[1]], nels[kept_axes[2]])
         local_dims = (dims[kept_axes[1]], dims[kept_axes[2]])
@@ -127,32 +127,38 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
             ip = Lagrange{RefTriangle,order}()
             ip_geo = Lagrange{RefTriangle,1}()
             qr = QuadratureRule{RefTriangle}(order + 1)
+            fqr = FacetQuadratureRule{RefTriangle}(order + 1)
         else
             grid = generate_grid(Quadrilateral, local_nels, Vec(0.0, 0.0), Vec(local_dims...))
             ip = Lagrange{RefQuadrilateral,order}()
             ip_geo = Lagrange{RefQuadrilateral,1}()
             qr = QuadratureRule{RefQuadrilateral}(order + 1)
+            fqr = FacetQuadratureRule{RefQuadrilateral}(order + 1)
         end
         dh = DofHandler(grid)
         add!(dh, :u, ip^2)
         close!(dh)
         cv = CellValues(qr, ip^2, ip_geo)
+        fv = FacetValues(fqr, ip^2, ip_geo)
     else
         if element_type == "simplex"
             grid = generate_grid(Tetrahedron, Tuple(nels[1:3]), Vec(0.0, 0.0, 0.0), Vec(Tuple(dims[1:3])...))
             ip = Lagrange{RefTetrahedron,order}()
             ip_geo = Lagrange{RefTetrahedron,1}()
             qr = QuadratureRule{RefTetrahedron}(order + 1)
+            fqr = FacetQuadratureRule{RefTetrahedron}(order + 1)
         else
             grid = generate_grid(Hexahedron, Tuple(nels[1:3]), Vec(0.0, 0.0, 0.0), Vec(Tuple(dims[1:3])...))
             ip = Lagrange{RefHexahedron,order}()
             ip_geo = Lagrange{RefHexahedron,1}()
             qr = QuadratureRule{RefHexahedron}(order + 1)
+            fqr = FacetQuadratureRule{RefHexahedron}(order + 1)
         end
         dh = DofHandler(grid)
         add!(dh, :u, ip^3)
         close!(dh)
         cv = CellValues(qr, ip^3, ip_geo)
+        fv = FacetValues(fqr, ip^3, ip_geo)
     end
 
     face_normal_axis_global = lowercase(get(exp_config, "face_normal_axis", "x"))
@@ -297,18 +303,29 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         end
     else
         if load_case == "simple_shear"
+            # Bottom-plate grip: fixing the tangential component on the min face lets
+            # the shear reaction enter as a distributed traction; otherwise the net
+            # tangential load would be reacted at a single corner anchor.
             add_face_zero!(min_face, normal_idx)
+            add_face_zero!(min_face, component_idx)
             add_face_zero!(max_face, normal_idx)
             if control == "Disp" || control == "Strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         elseif load_case == "shear"
+            # End shear: the clamped base plate is the physical grip of this load case.
+            for idx in 1:spatial_dim
+                add_face_zero!(min_face, idx)
+            end
             if control == "Disp" || control == "Strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         else
+            # Roller support on the fixed face for every control, so Force/Stress
+            # loading reacts as a distributed normal traction and the anchors stay
+            # load-free (the homogeneous uniaxial field satisfies them exactly).
+            add_face_zero!(min_face, normal_idx)
             if control == "Disp" || control == "Strain"
-                add_face_zero!(min_face, normal_idx)
                 add_face_prescribed!(max_face, component_idx)
             end
         end
@@ -333,6 +350,29 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         face_dofs[axis] = copy(tmp.prescribed_dofs)
     end
 
+    # Consistent nodal weights for a uniform traction on the loaded face
+    # (∫ N dΓ per dof). Force/Stress control distributes the total load with
+    # these instead of an equal per-dof split, which overloads corner/edge
+    # nodes and distorts the deformed shape near the face.
+    w_face = zeros(ndofs(dh))
+    for facet in FacetIterator(dh, getfacetset(grid, max_face))
+        reinit!(fv, facet)
+        dofs = celldofs(facet)
+        for qp in 1:getnquadpoints(fv)
+            dΓ = getdetJdV(fv, qp)
+            for i in 1:getnbasefunctions(fv)
+                # Vector-valued shape function: exactly one component is nonzero.
+                w_face[dofs[i]] += sum(shape_value(fv, qp, i)) * dΓ
+            end
+        end
+    end
+    face_dof_weights = Dict{String,Vector{Float64}}()
+    for axis in axes_avail
+        wa = w_face[face_dofs[axis]]
+        s = sum(wa)
+        face_dof_weights[axis] = s > 0 ? wa ./ s : fill(1.0 / max(length(wa), 1), length(wa))
+    end
+
     setup_meta = Dict{String,Any}(
         "dims" => Float64.(dims),
         "local_dims" => Float64.(local_dims),
@@ -344,12 +384,13 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         "load_component" => load_component,
         "loaded_face" => max_face,
         "face_dofs" => face_dofs,
+        "face_dof_weights" => face_dof_weights,
         "is_2d" => is_2d,
         "element_type" => element_type,
         "cell_type" => concrete_element_type,
         "boundary_handling" => boundary_handling,
         "kept_axes" => kept_axes,
-        "dropped_axis" => get(geom_config, "dropped_axis", -1)
+        "dropped_axis" => get(geom_config, "dropped_axis", is_2d ? first(setdiff([1, 2, 3], kept_axes)) : -1)
     )
 
     return grid, dh, cv, ch, setup_meta

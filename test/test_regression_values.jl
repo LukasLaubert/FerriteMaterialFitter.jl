@@ -101,8 +101,8 @@ function run_simple_shear(boundary_handling::String)
 end
 
 # FEM-ground-truth values for the 4x2x2 mesh with Hooke (E=100, nu=0.3):
-# - simple_shear + minimal_anchor = 0.264457  (cantilever-style shear)
-# - simple_shear + full_clamp     = 0.771051  (true simple shear)
+# - simple_shear + minimal_anchor = 0.762579  (bottom-plate grip, lateral faces free)
+# - simple_shear + full_clamp     = 0.771051  (legacy clamp with lateral face constraints)
 # These are deterministic for this mesh/material/BC combination. The test
 # pins them with a tight tolerance so future Fitter changes don't silently
 # shift the reaction.
@@ -110,9 +110,9 @@ const TOL = 1e-4
 
 @testset "Regression values for simple_shear/Disp reactions" begin
     got_min = run_simple_shear("minimal_anchor")
-    @printf("    simple_shear/Disp + minimal_anchor = %.6f  (expected ~0.264457)\n", got_min)
+    @printf("    simple_shear/Disp + minimal_anchor = %.6f  (expected ~0.762579)\n", got_min)
     @test isfinite(got_min)
-    @test got_min ≈ 0.264457 atol = TOL
+    @test got_min ≈ 0.762579 atol = TOL
 
     got_full = run_simple_shear("full_clamp")
     @printf("    simple_shear/Disp + full_clamp     = %.6f  (expected ~0.771051)\n", got_full)

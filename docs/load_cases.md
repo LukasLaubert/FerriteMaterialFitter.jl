@@ -81,14 +81,17 @@ constrained. Two values are recognized; the parser also accepts many aliases
 
 | Value | Aliases | What it does |
 |-------|---------|--------------|
-| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | **Statically determinate** support: the support face is free to contract laterally, and only the minimal set of corner DOFs needed to remove rigid-body translation and rotation is anchored. This imposes no spurious constraint, so a homogeneous load case produces the theoretically homogeneous stress state (zero lateral stress in uniaxial tension). This is the mechanics-standard treatment for material-parameter calibration and the default. |
+| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | **Load-path grip plus determinate anchors**: the support face carries only the physical grip of the load case — a normal-direction roller for `normal` (all controls, including Force/Stress), roller + tangential grip for `simple_shear` (the "bottom plate"), and a full base clamp for `shear` (end shear is defined by its clamped base). Lateral contraction stays free everywhere it physically is, and the remaining rigid-body modes are removed by a minimal set of corner anchors that carry zero load. A homogeneous load case therefore produces the theoretically homogeneous stress state (zero lateral stress in uniaxial tension, exactly affine deformation). This is the mechanics-standard treatment for material-parameter calibration and the default. |
 | `full_clamp` | `full`, `legacy`, `clamp`, `clamped`, `face`, `faces`, `fullface`, `fullside` | **Statically indeterminate** legacy support: the support face is fully clamped in every direction (and the loaded face translated rigidly). Clamping suppresses lateral contraction at the face, which introduces spurious lateral stress / Poisson "locking" in a boundary layer near the clamp. Use it only when the physical test really glued or clamped the specimen face and that structural effect is part of the data. |
 
 `minimal_anchor` is the default: for calibrating material parameters from
 nominally homogeneous tests it is the correct choice, because the clamping
 artifact of `full_clamp` would otherwise be fitted into the material
 parameters. Choose `full_clamp` deliberately, per experiment, when the
-boundary-layer effect is genuinely present in the measured data. The same
+boundary-layer effect is genuinely present in the measured data. Under
+Force/Stress control the total load is distributed over the loaded face with
+consistent (area-weighted, `∫N dΓ`) nodal forces, so a uniform traction is
+reproduced exactly on any mesh and element order. The same
 option can be set per-experiment by adding a `boundary_handling` key on the
 experiment sheet's local config block (the config sheet's
 `Tab-overwritable` column controls whether per-experiment overrides are

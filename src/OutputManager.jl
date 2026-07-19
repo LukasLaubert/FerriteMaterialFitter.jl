@@ -211,6 +211,11 @@ function write_vtk_snapshot(vtk_path::String, diagnostics::Dict)
 end
 
 function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::Dict; vtk_mode::String="full", partial::Bool=false)
+    # Single-point (QP) results carry no FE mesh — nothing to export.
+    if !haskey(diagnostics, "grid")
+        @info "Skipping VTK export for `$exp_name`: the single-point (QP) solver has no FE mesh."
+        return
+    end
     mode = lowercase(vtk_mode)
     history = get(diagnostics, "history", Vector{Dict{String,Any}}())
     suffix = partial ? "_partial" : ""

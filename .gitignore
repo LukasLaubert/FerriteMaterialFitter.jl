@@ -9,3 +9,5 @@
 scratch/*
 
 **/Manifest.toml
+
+**/~$*.xlsx

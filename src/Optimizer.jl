@@ -727,7 +727,18 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     preview_plot_every = Int(get(get(config, "Output", Dict()), "preview_plot_every", 0))
     last_snapshot_error = Ref(Inf)
 
+    # Graceful stop signal that also works in multithreaded runs, where Ctrl+C
+    # may be delivered to a worker thread with no handler and crash the process:
+    # creating a `STOP` file in the run's output directory ends the optimization
+    # through the same best-so-far finalization as Ctrl+C.
+    stop_file = joinpath(out_dir, "STOP")
+    println("To stop the run gracefully at any time, create the file: $stop_file")
+
     tracked_obj = function (x)
+        if isfile(stop_file)
+            append_progress_log(state, "STOP file detected at $stop_file. Ending the optimization gracefully.")
+            throw(InterruptException())
+        end
         # 1. Objective Evaluation (Outside lock)
         err, results, iter_val = objective_function(x, names, config, experiments, material_builder, setup_builder, state)
 

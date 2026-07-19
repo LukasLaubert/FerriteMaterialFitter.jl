@@ -221,7 +221,8 @@ function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
                         applied_force = control == "force" ? input_val : input_val * A0
                         push!(store[name], applied_force)
                     else
-                        thickness = is_2d ? setup_meta["dims"][setup_meta["dropped_axis"]] : 1.0
+                        dropped = get(setup_meta, "dropped_axis", -1)
+                        thickness = (is_2d && dropped in 1:3) ? setup_meta["dims"][dropped] : 1.0
                         push!(store[name], force_sign * sum(r_measure[face_dofs]) * thickness)
                     end
                 else
@@ -282,6 +283,7 @@ function run_single_substep!(
     control::String,
     ch,
     right_dofs::Vector{Int},
+    right_weights::Vector{Float64},
     L0::Float64,
     A0::Float64,
     newton_max_iters::Int,
@@ -299,9 +301,9 @@ function run_single_substep!(
     Ferrite.apply!(trial_u, ch)
     fill!(r_ext, 0.0)
     if control == "Force"
-        r_ext[right_dofs] .= input_val / max(length(right_dofs), 1)
+        r_ext[right_dofs] .= input_val .* right_weights
     elseif control == "Stress"
-        r_ext[right_dofs] .= (input_val * A0) / max(length(right_dofs), 1)
+        r_ext[right_dofs] .= (input_val * A0) .* right_weights
     end
     fill!(last_r_measure, 0.0)
 
@@ -433,6 +435,10 @@ function run_simulation(
 
     local_load_component = get(setup_meta, "load_component", lowercase(get(exp_config, "load_component", "x")))
     right_dofs = get(setup_meta["face_dofs"], local_load_component, Int[])
+    # Consistent traction weights from the setup; equal split as fallback for
+    # custom setup builders that don't provide them.
+    right_weights = get(get(setup_meta, "face_dof_weights", Dict{String,Vector{Float64}}()), local_load_component,
+        fill(1.0 / max(length(right_dofs), 1), length(right_dofs)))
     times = Float64[0.0]
     inputs = Float64[input_value_at(exp_config, 0.0)]
     sim_outputs_dict = Dict{String,Vector{Float64}}(spec["name"] => Float64[0.0] for spec in get(exp_config, "_target_specs", Vector{Dict{String,Any}}()))
@@ -494,7 +500,7 @@ function run_simulation(
         while !success
             end_time = current_time + dt
             input_val = input_value_at(exp_config, end_time)
-            substep = run_single_substep!(u, fem, dt, input_val, control, ch, right_dofs, L0, A0, newton_max_iters, newton_tol, r_ext, r_newton, r_measure)
+            substep = run_single_substep!(u, fem, dt, input_val, control, ch, right_dofs, right_weights, L0, A0, newton_max_iters, newton_tol, r_ext, r_newton, r_measure)
             success = substep[1]
             if success
                 committed_u = substep[2]

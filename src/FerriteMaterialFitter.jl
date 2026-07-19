@@ -44,4 +44,14 @@ include("Visualization.jl")
 export run_optimization, load_config, default_build_fe_setup,
     load_experiments_for_config, interpolate_series, compute_experiment_error
 
+function __init__()
+    # Headless sessions (CI, background jobs, redirected stdout): GR's default
+    # interactive Qt workstation can hang indefinitely without a window station.
+    # Force the offscreen PNG workstation unless the user chose one or runs
+    # interactively (a REPL or a terminal-attached script keeps its preview).
+    if !haskey(ENV, "GKSwstype") && !isinteractive() && !(stdout isa Base.TTY)
+        ENV["GKSwstype"] = "100"
+    end
+end
+
 end
