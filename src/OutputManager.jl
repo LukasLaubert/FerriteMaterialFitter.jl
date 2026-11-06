@@ -8,12 +8,12 @@ function get_output_options(config::Dict)
         "include_targets_in_csv" => get(output_cfg, "include_targets_in_csv", true),
         "include_inputs_in_csv" => get(output_cfg, "include_inputs_in_csv", true),
         "include_mismatch_in_csv" => get(output_cfg, "include_mismatch_in_csv", true),
-        "vtk_mode" => get(output_cfg, "vtk_mode", "full"),
+        "vtk_mode" => get(output_cfg, "vtk_mode", "final"),
         "preview_plot_every" => get(output_cfg, "preview_plot_every", 0),
     )
 end
 
-# Write per-component cell-averaged scalar fields for stress and strain, and invariants.
+# Write per-component cell-averaged scalar fields for stress and strain, and invariants
 function write_cell_component_fields!(vtk, stress_field, strain_field, n_qp, n_cells, setup_meta::Dict)
     is_2d = get(setup_meta, "is_2d", false)
     kept_axes = get(setup_meta, "kept_axes", [1, 2, 3])
@@ -67,8 +67,7 @@ function write_cell_component_fields!(vtk, stress_field, strain_field, n_qp, n_c
             # Volumetric stress = trace(sigma) / 3
             volumetric_sum += Ferrite.Tensors.tr(stress_tensor) / 3.0
 
-            # Von Mises = sqrt(3/2 * s:s)
-            # Since tensors are promoted to 3D early, we use the unified 3D formula.
+            # Von Mises = sqrt(3/2 * s:s) via the unified 3D formula (tensors are promoted early)
             deviatoric_stress = Ferrite.Tensors.dev(stress_tensor)
             von_mises_sum += sqrt(1.5 * (deviatoric_stress ⊡ deviatoric_stress))
         end
@@ -125,8 +124,8 @@ function _promote_stress_to_3d(sigma::SymmetricTensor{2,2,T}, mat, state, is_pla
         elseif hasproperty(state, :sigma_zz)
             sigma_zz = T(state.sigma_zz)
         else
-            # Best-effort fallback for simple linear elasticity (requires model to expose nu/v)
-            nu = hasproperty(mat, :nu) ? mat.nu : (hasproperty(mat, :ν) ? mat.ν : 0.3)
+            nu = something(material_poisson_or_nothing(mat, true), NaN)
+            require_poisson(nu, mat)
             sigma_zz = T(nu) * (sigma[1, 1] + sigma[2, 2])
         end
         return SymmetricTensor{2,3,T}((sigma[1, 1], sigma[2, 1], z, sigma[2, 2], z, sigma_zz))
@@ -145,7 +144,8 @@ function _promote_strain_to_3d(eps::SymmetricTensor{2,2,T}, mat, state, is_plane
         elseif hasproperty(state, :eps_zz)
             eps_zz = T(state.eps_zz)
         else
-            nu = hasproperty(mat, :nu) ? mat.nu : (hasproperty(mat, :ν) ? mat.ν : 0.3)
+            nu = something(material_poisson_or_nothing(mat, false), NaN)
+            require_poisson(nu, mat)
             eps_zz = -T(nu) / (1 - T(nu)) * (eps[1, 1] + eps[2, 2])
         end
         return SymmetricTensor{2,3,T}((eps[1, 1], eps[2, 1], z, eps[2, 2], z, eps_zz))
@@ -160,7 +160,7 @@ function compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u::AbstractVect
     strain_field = nothing
 
     is_2d = get(setup_meta, "is_2d", false)
-    # allow_lateral_contraction flag(s) determine is_plane_stress upstream.
+    # is_plane_stress comes from the allow_lateral_contraction flags upstream
     is_plane_strain = is_2d && !get(setup_meta, "is_plane_stress", true)
 
     for cell_id in 1:n_cells
@@ -172,7 +172,7 @@ function compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u::AbstractVect
 
         for qp in 1:n_qp
             qp_state = cell_states[qp]
-            sigma_raw = FerriteMaterials._compute_stress_qp(mat, cv, nothing, qp, u_local, qp_state, dt)
+            sigma_raw = FerriteSolidMechanics.compute_qp_stress(mat, cv, qp, u_local, qp_state; dt=dt)
             strain_raw = function_symmetric_gradient(cv, qp, u_local)
 
             # Promote to 3D early while we have the material state
@@ -210,8 +210,8 @@ function write_vtk_snapshot(vtk_path::String, diagnostics::Dict)
     end
 end
 
-function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::Dict; vtk_mode::String="full", partial::Bool=false)
-    # Single-point (QP) results carry no FE mesh — nothing to export.
+function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::Dict; vtk_mode::String="final", partial::Bool=false)
+    # Single-point (QP) results carry no FE mesh — nothing to export
     if !haskey(diagnostics, "grid")
         @info "Skipping VTK export for `$exp_name`: the single-point (QP) solver has no FE mesh."
         return

@@ -1,4 +1,4 @@
-using FerriteMaterials
+using FerriteSolidMechanics
 
 function _registry_builder(sheet::String)
     key = FerriteMaterialFitter.material_registry_key(sheet)
@@ -9,7 +9,7 @@ end
 function _build_from_sheet(sheet::String, pairs::Pair{String,Float64}...)
     params = Dict{String,Float64}(pairs)
     mat = _registry_builder(sheet)(params)
-    @test mat isa FerriteMaterials.AbstractMaterial
+    @test mat isa FerriteSolidMechanics.AbstractMaterial
     return mat
 end
 
@@ -63,7 +63,7 @@ function _moammm_params()
     return params
 end
 
-@testset "Material registry uses current FerriteMaterials constructors" begin
+@testset "Material registry uses current FerriteSolidMechanics constructors" begin
     _build_from_sheet("Hooke", "E" => 100.0, "nu" => 0.3)
     _build_from_sheet("Hooke", "E" => 100.0, "nu" => 0.3, "is_2d" => 1.0, "is_plane_stress" => 1.0)
     _build_from_sheet("NeoHooke", "E" => 100.0, "nu" => 0.3)
@@ -77,16 +77,16 @@ end
         key = FerriteMaterialFitter.material_registry_key(sheet)
         @test key == "vevpzhao2021ad"
         mat = FerriteMaterialFitter.MATERIAL_MODEL_REGISTRY[key]["builder"](_zhao_params())
-        @test mat isa FerriteMaterials.AbstractMaterial
+        @test mat isa FerriteSolidMechanics.AbstractMaterial
     end
 
     key = FerriteMaterialFitter.material_registry_key("VEVP_Zhao2021_AT")
     @test key == "vevpzhao2021at"
-    @test FerriteMaterialFitter.MATERIAL_MODEL_REGISTRY[key]["builder"](_zhao_params()) isa FerriteMaterials.AbstractMaterial
+    @test FerriteMaterialFitter.MATERIAL_MODEL_REGISTRY[key]["builder"](_zhao_params()) isa FerriteSolidMechanics.AbstractMaterial
 
     key = FerriteMaterialFitter.material_registry_key("VEVP_Mustafa_AD")
     @test key == "vevpmoammm"
-    @test FerriteMaterialFitter.MATERIAL_MODEL_REGISTRY[key]["builder"](_moammm_params()) isa FerriteMaterials.AbstractMaterial
+    @test FerriteMaterialFitter.MATERIAL_MODEL_REGISTRY[key]["builder"](_moammm_params()) isa FerriteSolidMechanics.AbstractMaterial
 end
 
 @testset "Bundled VEPD/Zhao workbooks pass material preflight" begin

@@ -1,7 +1,7 @@
 using Test
 using FerriteMaterialFitter
 using FerriteMaterialFitter: run_simulation
-using FerriteMaterials: Hooke2D
+using FerriteSolidMechanics: Hooke2D
 using DataFrames
 
 const E    = 100.0
@@ -41,7 +41,7 @@ function base_runtime(; plane_stress::Bool = true)
         "allow_lateral_contraction"  => true,
         "allow_lateral_contraction_x" => true,
         "allow_lateral_contraction_y" => true,
-        # z is the dropped axis in 2D; if true, plane stress; if false, plane strain.
+        # z is the dropped axis in 2D; if true, plane stress; if false, plane strain
         "allow_lateral_contraction_z" => plane_stress,
         "is_plane_stress"             => plane_stress,
     )

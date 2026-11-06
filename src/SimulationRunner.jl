@@ -56,11 +56,7 @@ function build_simulation_schedule(exp_conf::Dict)
     min_dt = get(runtime, "min_timestep", min(default_dt, first_step) / 1024)
     growth = get(runtime, "timestep_increase_factor", 1.1)
     max_halvings = Int(get(runtime, "max_halvings", 12))
-    # Guard against runaway evaluations: a pathological parameter set can make the
-    # material converge only at a tiny dt, so the adaptive loop would otherwise grind
-    # through millions of accepted steps instead of failing fast. Cap the number of
-    # accepted steps at a generous multiple of the nominal count; exceeding it is
-    # treated like a non-converging step (penalty during optimization).
+    # Step budget: fail fast with penalty instead of grinding millions of tiny steps
     step_budget = max(1, Int(get(runtime, "max_sim_steps", max(1000, 25 * num_simsteps))))
     return Dict(
         "first_step" => first_step,
@@ -74,10 +70,7 @@ function build_simulation_schedule(exp_conf::Dict)
     )
 end
 
-# Adaptive time-step policy shared by the FE and QP drivers. `shrink=0.5` reproduces
-# the previous halving-on-failure behaviour; `grow`, `dt_min`, `dt_max`, and the
-# consecutive-rejection budget map onto `timestep_increase_factor`, `min_timestep`,
-# `max_timestep`, and `max_halvings`.
+# Shared FE/QP step policy; keys map onto the Runtime timestep settings
 function build_timestep_controller(schedule::Dict)
     return TimeStepController(;
         dt_min=schedule["min_dt"],
@@ -88,27 +81,53 @@ function build_timestep_controller(schedule::Dict)
     )
 end
 
-# Function barriers to force specialization on the exact `state` struct type per element.
-# This eliminates all runtime reflection (`hasproperty`) overhead or boxing inside the deep quadrature loops!
-@inline function _get_out_stress(sigma, mat, state, is_plane_strain::Bool, nu_val::T) where T
-    is_plane_strain || return zero(T)
+# Function barriers specialize machine code to the exact state type (zero-cost reflection)
+"""Poisson ratio for 2D out-of-plane post-processing. Prefers a stored `nu`/`ν`
+field; recovers it exactly from the stiffness of linear-elastic materials;
+returns `nothing` otherwise (callers with state-provided out-of-plane values
+never need it, others error loudly via `require_poisson`)."""
+function material_poisson_or_nothing(mat, is_plane_strain::Bool)
+    hasproperty(mat, :nu) && return Float64(mat.nu)
+    hasproperty(mat, :ν) && return Float64(mat.ν)
+    if hasproperty(mat, :C)
+        C = mat.C
+        c11, c12 = C[1, 1, 1, 1], C[1, 1, 2, 2]
+        # Plane strain: ν = λ/(2(λ+μ)) = c12/(c11+c12); plane stress: ν = c12/c11
+        denom = is_plane_strain ? c11 + c12 : c11
+        if isfinite(denom) && denom != 0.0
+            nu = c12 / denom
+            isfinite(nu) && return Float64(nu)
+        end
+    end
+    return nothing
+end
+
+@inline function require_poisson(nu_val::Float64, mat)
+    isnan(nu_val) && error("Material `$(typeof(mat))` provides no Poisson ratio (`nu`) and none can be recovered; 2D out-of-plane post-processing cannot use a silent 0.3 fallback. Add `nu` to the material model.")
+    return nu_val
+end
+
+@inline function _get_out_stress(sigma, mat, state, is_plane_strain::Bool, nu_val::Float64)
+    is_plane_strain || return zero(typeof(sigma[1, 1]))
     if hasproperty(state, :sigma_out)
-        return T(state.sigma_out)
+        return typeof(sigma[1, 1])(state.sigma_out)
     elseif hasproperty(state, :sigma_zz)
-        return T(state.sigma_zz)
+        return typeof(sigma[1, 1])(state.sigma_zz)
     else
-        return nu_val * (sigma[1,1] + sigma[2,2])
+        nu = require_poisson(nu_val, mat)
+        return nu * (sigma[1,1] + sigma[2,2])
     end
 end
 
-@inline function _get_out_strain(strain, mat, state, is_plane_strain::Bool, nu_val::T) where T
-    is_plane_strain && return zero(T)
+@inline function _get_out_strain(strain, mat, state, is_plane_strain::Bool, nu_val::Float64)
+    is_plane_strain && return zero(typeof(strain[1, 1]))
     if hasproperty(state, :eps_out)
-        return T(state.eps_out)
+        return typeof(strain[1, 1])(state.eps_out)
     elseif hasproperty(state, :eps_zz)
-        return T(state.eps_zz)
+        return typeof(strain[1, 1])(state.eps_zz)
     else
-        return -nu_val / (1 - nu_val) * (strain[1,1] + strain[2,2])
+        nu = require_poisson(nu_val, mat)
+        return -nu / (1 - nu) * (strain[1,1] + strain[2,2])
     end
 end
 
@@ -122,8 +141,8 @@ function compute_volume_averages(grid, dh, cv, mat, states_old, u::AbstractVecto
     is_2d = get(setup_meta, "is_2d", false)
     is_plane_strain = is_2d && !get(setup_meta, "is_plane_stress", true)
     
-    # Pre-extract material constants outside the loop
-    nu_val = hasproperty(mat, :nu) ? Float64(mat.nu) : (hasproperty(mat, :ν) ? Float64(mat.ν) : 0.3)
+    # NaN marks unavailable Poisson info; `require_poisson` errors loudly at point of use
+    nu_val = is_2d ? something(material_poisson_or_nothing(mat, is_plane_strain), NaN) : NaN
 
     for cell_id in 1:getncells(grid)
         coords = getcoordinates(grid, cell_id)
@@ -133,14 +152,13 @@ function compute_volume_averages(grid, dh, cv, mat, states_old, u::AbstractVecto
         cell_states = states_old[cell_id]
         for qp in 1:getnquadpoints(cv)
             weight = getdetJdV(cv, qp)
-            sigma = FerriteMaterials._compute_stress_qp(mat, cv, nothing, qp, u_local, cell_states[qp], dt)
+            sigma = FerriteSolidMechanics.compute_qp_stress(mat, cv, qp, u_local, cell_states[qp]; dt=dt)
             strain = function_symmetric_gradient(cv, qp, u_local)
 
             if is_2d
-                # Using function barriers dynamically specializes the machine code 
-                # to the exact `state` type, yielding zero-cost reflection!
-                s_out = _get_out_stress(sigma, mat, cell_states[qp], is_plane_strain, typeof(sigma[1,1])(nu_val))
-                e_out = _get_out_strain(strain, mat, cell_states[qp], is_plane_strain, typeof(strain[1,1])(nu_val))
+                # Function barrier: specialize to the exact state type
+                s_out = _get_out_stress(sigma, mat, cell_states[qp], is_plane_strain, nu_val)
+                e_out = _get_out_strain(strain, mat, cell_states[qp], is_plane_strain, nu_val)
                 out_stress_sum += s_out * weight
                 out_strain_sum += e_out * weight
             end
@@ -196,8 +214,19 @@ function map_global_to_local_tensor_dir(direction::String, setup_meta::Dict)
     return dir
 end
 
+@inline function poisson_ratio_value(axial::Float64, lateral::Float64, eps::Float64)
+    (isfinite(axial) && isfinite(lateral) && abs(axial) > eps) || return NaN
+    return -lateral / axial
+end
+
+# One global axis of the volume-averaged strain, using the out-of-plane average when dropped in 2D
+@inline function _poisson_axis_value(ax::Char, strain_avg, out_strain_avg, setup_meta)
+    loc = map_global_to_local_axis(ax, setup_meta)
+    return loc == "dropped" ? out_strain_avg : tensor_component_value(strain_avg, loc * loc)
+end
+
 function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict, setup_meta, u, r_measure, input_val::Float64, A0::Float64, stress_avg, strain_avg, out_stress_avg, out_strain_avg)
-    force_sign = get(exp_config, "force_sign", -1.0)
+    force_sign = Float64(get(get(exp_config, "Runtime", Dict{String,Any}()), "force_sign", -1.0))
     is_2d = get(setup_meta, "is_2d", false)
     control = lowercase(string(get(exp_config, "control", "Disp")))
     input_axis = lowercase(string(get(exp_config, "load_component", "x")))
@@ -238,6 +267,12 @@ function extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
             else
                 push!(store[name], tensor_component_value(kind == "stress" ? stress_avg : strain_avg, loc_dir))
             end
+        elseif kind == "poisson"
+            eps = Float64(get(get(exp_config, "Runtime", Dict{String,Any}()), "poisson_eps", 1e-12))
+            dir = uppercase(direction)
+            ax_val = _poisson_axis_value(dir[1], strain_avg, out_strain_avg, setup_meta)
+            lat_val = length(dir) == 1 ? sum(_poisson_axis_value(c, strain_avg, out_strain_avg, setup_meta) for c in "XYZ" if c != dir[1]) / 2 : _poisson_axis_value(dir[2], strain_avg, out_strain_avg, setup_meta)
+            push!(store[name], poisson_ratio_value(Float64(ax_val), Float64(lat_val), eps))
         else
             error("Unsupported output kind `$kind`.")
         end
@@ -257,13 +292,9 @@ function compute_L0_A0(dims, normal_idx::Int)
     return L0, A0
 end
 
-# The assembler's `try_stiffness_matrix` only converts `LocalAssemblyFailure` into a
-# soft failure; other constitutive blowups on pathological optimizer candidates
-# (DomainError, singular local systems, assertion guards) are rethrown, possibly
-# wrapped in task exceptions by the threaded assembly. Unwrap and classify them here
-# so the adaptive time stepping can retry instead of crashing the optimization.
+# Only `LocalAssemblyFailure` is a soft failure; unwrap other blowups so stepping can retry
 _fe_recoverable_leaf(err) =
-    err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError ||
+    err isa FerriteSolidMechanics.LocalAssemblyFailure || err isa DomainError ||
     err isa LinearAlgebra.SingularException || err isa AssertionError
 
 function _fe_assembly_recoverable(err)
@@ -277,7 +308,7 @@ end
 
 function run_single_substep!(
     u::Vector{Float64},
-    fem::FerriteMaterials.GenericMaterialAssembler,
+    fem::FerriteSolidMechanics.GenericMaterialAssembler,
     dt::Float64,
     input_val::Float64,
     control::String,
@@ -293,33 +324,33 @@ function run_single_substep!(
     last_r_measure::Vector{Float64}
 )
     trial_u = copy(u)
-    if control == "Disp"
+    ctl = lowercase(string(control))
+    if ctl == "disp"
         Ferrite.update!(ch, input_val)
-    elseif control == "Strain"
+    elseif ctl == "strain"
         Ferrite.update!(ch, input_val * L0)
     end
     Ferrite.apply!(trial_u, ch)
     fill!(r_ext, 0.0)
-    if control == "Force"
+    if ctl == "force"
         r_ext[right_dofs] .= input_val .* right_weights
-    elseif control == "Stress"
+    elseif ctl == "stress"
         r_ext[right_dofs] .= (input_val * A0) .* right_weights
     end
     fill!(last_r_measure, 0.0)
 
     for iter in 1:newton_max_iters
         res = try
-            FerriteMaterials.try_stiffness_matrix(fem, trial_u; dt=dt)
+            FerriteSolidMechanics.try_stiffness_matrix(fem, trial_u; dt=dt)
         catch err
             _fe_assembly_recoverable(err) || rethrow(err)
             (converged=false, K=nothing, r=nothing, error=err)
         end
         if !res.converged
-            FerriteMaterials.revert_states!(fem)
+            FerriteSolidMechanics.revert_states!(fem)
             return false, trial_u, last_r_measure
         end
-        # Newton residual r_ext - r_int; keep the pre-`apply_zero!` copy so the
-        # loaded-face entries still carry the reaction force for force extraction.
+        # Keep the pre-`apply_zero!` residual copy: loaded-face entries carry the reaction force
         @. r_newton = r_ext - res.r
         last_r_measure .= r_newton
         apply_zero!(res.K, r_newton, ch)
@@ -328,7 +359,7 @@ function run_single_substep!(
             trial_u .+= solve_newton_increment(res.K, r_newton)
         catch err
             if err isa DomainError || err isa LinearAlgebra.SingularException
-                FerriteMaterials.revert_states!(fem)
+                FerriteSolidMechanics.revert_states!(fem)
                 return false, trial_u, last_r_measure
             else
                 rethrow(err)
@@ -336,7 +367,7 @@ function run_single_substep!(
         end
         Ferrite.apply!(trial_u, ch)
     end
-    FerriteMaterials.revert_states!(fem)
+    FerriteSolidMechanics.revert_states!(fem)
     return false, trial_u, last_r_measure
 end
 
@@ -351,8 +382,7 @@ function run_simulation(
     eval_id::Int=0
 )
     name = exp_config["_name"]
-    # Homogeneous single-QP driver: opt-in via `solver = qp` and only for the
-    # built-in box setup and supported load cases; otherwise fall through to FE.
+    # Single-QP driver needs `solver = qp`, the built-in box setup and a supported load case, else FE
     if use_qp_solver(exp_config, setup_builder)
         return run_qp_simulation(params, exp_config, global_model_config, material_builder;
             return_diagnostics=return_diagnostics, penalty_mode=penalty_mode, eval_id=eval_id)
@@ -373,25 +403,8 @@ function run_simulation(
     setup_meta["allow_lateral_contraction_y"] = get(runtime, "allow_lateral_contraction_y", true)
     setup_meta["allow_lateral_contraction_z"] = get(runtime, "allow_lateral_contraction_z", true)
 
-    # Determine plane stress vs plane strain via the contraction flag of the dropped axis in 2D
-    # unless explicitly set in the configuration.
-    is_plane_stress = true
-    if setup_meta["is_2d"]
-        if haskey(runtime, "is_plane_stress")
-            is_plane_stress = runtime["is_plane_stress"]
-        elseif haskey(runtime, "is_plane_strain")
-            is_plane_stress = !runtime["is_plane_strain"]
-        else
-            dropped_axis = get(setup_meta, "dropped_axis", 3)
-            if dropped_axis == 1 && !setup_meta["allow_lateral_contraction_x"]
-                is_plane_stress = false
-            elseif dropped_axis == 2 && !setup_meta["allow_lateral_contraction_y"]
-                is_plane_stress = false
-            elseif dropped_axis == 3 && !setup_meta["allow_lateral_contraction_z"]
-                is_plane_stress = false
-            end
-        end
-    end
+    # Plane stress vs strain via the shared helper (explicit flags win, else the contraction flag decides)
+    is_plane_stress = resolve_is_plane_stress(geom, runtime)
     setup_meta["is_plane_stress"] = is_plane_stress
 
     # Build material params: start from optimizer params, then inject 2D/plane-stress flags
@@ -402,18 +415,16 @@ function run_simulation(
     mat = material_builder(mat_params)
     n_qp = getnquadpoints(cv)
 
-    # --- Assembler-backed Newton loop (FerriteMaterials owns K/r/states) ---
-    # Match the quadrature rule the setup's CellValues use (order + 1) so the
-    # assembler's per-QP states align with the post-processing loops below.
+    # --- Assembler-backed Newton loop (FerriteSolidMechanics owns K/r/states) ---
+    # Match the setup CellValues quadrature (order + 1) so per-QP states align with post-processing
     quad_order = Int(get(geom, "interpolation_order", 1)) + 1
-    fem = FerriteMaterials.create_assembler(mat, dh, ch; quadrature_order=quad_order)
+    fem = FerriteSolidMechanics.create_assembler(mat, dh, ch; quadrature_order=quad_order)
     fem_nqp = fem._sdh_nqp[fem._sdh_cell_to_sdh[1]]
     fem_nqp == n_qp || error("Assembler quadrature ($(fem_nqp) points) does not match the setup CellValues ($(n_qp) points); check interpolation_order/quadrature consistency.")
-    # Linear materials (`is_linear`) carry no state in the assembler; the
-    # post-processing stress/strain loops still need one per quadrature point.
+    # Linear materials carry no assembler state; post-processing still needs one per QP
     for cell_id in 1:getncells(grid)
         if !isassigned(fem.states, cell_id)
-            fem.states[cell_id] = FerriteMaterials.AbstractMaterialState[create_state(mat) for _ in 1:n_qp]
+            fem.states[cell_id] = FerriteSolidMechanics.AbstractMaterialState[create_state(mat) for _ in 1:n_qp]
         end
     end
     states_old = fem.states   # alias kept for the diagnostics/postprocessing names below
@@ -423,7 +434,7 @@ function run_simulation(
     # ----------------------------------------------------------------------
 
     u = zeros(ndofs(dh))
-    control = get(exp_config, "control", "Disp")
+    control = lowercase(string(get(exp_config, "control", "Disp")))
     newton_max_iters = Int(get(runtime, "newton_max_iters", get(global_model_config, "newton_max_iters", 25)))
     newton_tol = Float64(get(runtime, "newton_tol", get(global_model_config, "newton_tol", 1e-6)))
     schedule = build_simulation_schedule(exp_config)
@@ -435,8 +446,7 @@ function run_simulation(
 
     local_load_component = get(setup_meta, "load_component", lowercase(get(exp_config, "load_component", "x")))
     right_dofs = get(setup_meta["face_dofs"], local_load_component, Int[])
-    # Consistent traction weights from the setup; equal split as fallback for
-    # custom setup builders that don't provide them.
+    # Traction weights from the setup; equal split as fallback for custom builders
     right_weights = get(get(setup_meta, "face_dof_weights", Dict{String,Vector{Float64}}()), local_load_component,
         fill(1.0 / max(length(right_dofs), 1), length(right_dofs)))
     times = Float64[0.0]
@@ -534,8 +544,8 @@ function run_simulation(
             end
         end
 
-        # Commit the converged trial states (trial -> previous) via the assembler.
-        FerriteMaterials.update_states!(fem)
+        # Commit the converged trial states (trial -> previous) via the assembler
+        FerriteSolidMechanics.update_states!(fem)
         u .= committed_u
         last_force_vector .= committed_r
         current_time += dt

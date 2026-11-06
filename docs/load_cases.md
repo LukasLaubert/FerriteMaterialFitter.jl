@@ -41,7 +41,7 @@ Recognized canonical keys (with their accepted aliases) live in
 | Canonical key | Aliases | Default |
 |---------------|---------|---------|
 | `method` | `optimization_method`, `optimizer`, `optimization method` | `ParticleSwarm` |
-| `max_iterations` | `max_iter`, `iterations`, `max iterations` | `20` |
+| `max_iterations` | `max_iter`, `iterations`, `max iterations` | `20` (PSO/BlackBoxOptim: generations; NelderMead/Fminbox: Optim iterations) |
 | `pop_size` | `population_size`, `swarm_size`, `particles`, `population` | `16` |
 | `num_simsteps` | `num_steps`, `simulation_steps`, `number of simulation steps` | `12` |
 | `start_timestep` | `initial_timestep`, `initial_dt` | `nothing` |
@@ -55,7 +55,10 @@ Recognized canonical keys (with their accepted aliases) live in
 | `newton_tol` | `newton_tolerance` | `1e-6` |
 | `error_factor` | `value_error_factor`, `global_error_factor` | `1.0` |
 | `slope_error_factor` | `lambda`, `global_slope_error_factor` | `0.0` |
-| `penalty_value` | `penalty`, `penalty_error` | `1e9` |
+| `penalty_value` | `penalty`, `penalty_error` | `1e9` (failed sims; deterministic +1..1e3 nudge by eval id, no RNG) |
+| `seed` | `random_seed`, `rng_seed` | `0` (`0` = nondeterministic; nonzero seeds the global RNG for PSO/BlackBoxOptim sampling) |
+| `force_sign` | `force sign`, `reaction_sign` | `-1.0` (flip to `+1.0` if your reference uses the internal `-R_int` sign) |
+| `poisson_eps` | `poisson epsilon`, `poisson_tol` | `1e-12` (axial strains below this give NaN Poisson, i.e. auto-masked; mask early steps with factor 0) |
 | `dimensions` | `size`, `specimen_dimensions` | `[1.0, 1.0, 1.0]` |
 | `num_elements` | `nels`, `elements`, `mesh_elements` | `[1, 1, 1]` |
 | `interpolation_order` | `element_order`, `order` | `1` |
@@ -68,7 +71,7 @@ Recognized canonical keys (with their accepted aliases) live in
 | `save_plots` | `plots` | `true` |
 | `save_csv` | `csv` | `true` |
 | `save_vtk` | `vtk` | `true` |
-| `vtk_mode` | `vtk mode` | `full` (use `final` for last-step only) |
+| `vtk_mode` | `vtk mode` | `final` (use `full` for every-step PVD history) |
 
 `method` must be one of `ParticleSwarm`, `NelderMead`, `BlackBoxOptim`,
 `Fminbox`. Unknown methods raise a hard error.
@@ -228,6 +231,18 @@ This is the string the simulation runner compares against to decide which
 constraint to apply (`if control == "Disp"` etc.). Make sure it is one of
 those four capitalized values; lowercase is silently treated as "Disp"
 fallback and the load will not be applied.
+
+### Error metric
+
+Per TARGET: `mean((factor * (sim - ref) / rms(ref))^2)`, plus an optional slope term scaled by the global `slope_error_factor`. The experiment total is multiplied by the global `error_factor`. Each TARGET is therefore self-normalized (forces, strains and Poisson ratios count equally); use per-column `factor` to re-balance. Blank/zero `factor` cells mask that step; masked steps are listed as INFO at parse time.
+
+### Poisson TARGETs (`poisson_xy`, `nu_xy`, …)
+
+A `Poisson`/`nu`/`transverse` TARGET with a two-letter direction (first = axial, second = lateral) fits the per-step ratio `sim_poisson = -strain_lateral / strain_axial` against reference ratios computed the same way.
+A single-letter direction (e.g. `poisson_x`) uses the mean of both transverse strains as lateral, which matches the pair form for isotropic materials and averages the anisotropy otherwise.
+INPUT drives the axial direction (e.g. `Strain_X` + TARGET `poisson_xy`); lateral faces must be free (`allow_lateral_contraction`).
+Works in FE and QP drivers.
+Mask `axial ≈ 0` steps with `factor 0`.
 
 ### `force_sign` convention
 

@@ -12,6 +12,9 @@ const QUANTITY_ALIASES = Dict(
     "cauchy" => "Stress",
     "sigma" => "Stress",
     "s" => "Stress",
+    "poisson" => "Poisson",
+    "nu" => "Poisson",
+    "transverse" => "Poisson",
     "strain" => "Strain",
     "epsilon" => "Strain",
     "eps" => "Strain",
@@ -123,8 +126,8 @@ function detect_header_rows(data)
     error("Could not detect header row in experiment sheet.")
 end
 
-# Returns the canonical key that was applied (or nothing if the row was not a setting).
-# `seen_keys` is mutated to track which keys have been set so far for duplicate detection.
+# Returns the canonical key that was applied (or nothing if the row was not a setting)
+# `seen_keys` is mutated to track which keys have been set so far for duplicate detection
 function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
     seen_keys::Union{Set{String},Nothing}=nothing,
     dup_warnings::Union{Vector{String},Nothing}=nothing,
@@ -135,6 +138,16 @@ function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
     is_blank_cell(key_cell) && return nothing
     canonical = lookup_alias(string(key_cell), CONFIG_KEY_ALIASES)
     isnothing(canonical) && return nothing
+
+    # Tab-overwritable enforcement: when the config sheet declares an allow-list
+    # (4th column), per-sheet overrides of non-listed keys are skipped loudly
+    ow = get(exp_conf, "_overwritable", nothing)
+    if ow isa Set && !isempty(ow) && !(canonical in ow)
+        msg = "WARNING sheet=`$sheetname` row=$row: setting `$(string(key_cell))` (`$canonical`) is not Tab-overwritable and will be IGNORED for this experiment."
+        @warn msg
+        isnothing(dup_warnings) || push!(dup_warnings, msg)
+        return nothing
+    end
 
     # Duplicate-key detection
     if !isnothing(seen_keys) && canonical in seen_keys
@@ -147,86 +160,9 @@ function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
     runtime = get!(exp_conf, "Runtime", Dict{String,Any}())
     geom = get!(exp_conf, "Geometry", Dict{String,Any}())
     output = get!(exp_conf, "Output", Dict{String,Any}())
-    optim = get!(exp_conf, "Optimization", Dict{String,Any}())
 
-    if canonical == "dimensions"
-        geom["dimensions"] = parse_dimensions_value(val_cell)
-    elseif canonical == "num_elements"
-        geom["nels"] = parse_dimensions_value(val_cell; integers=true)
-    elseif canonical == "interpolation_order"
-        geom["interpolation_order"] = Int(round(parse_float_like(val_cell)))
-    elseif canonical == "element_type"
-        geom["element_type"] = parse_element_type_value(val_cell)
-    elseif canonical == "num_simsteps"
-        runtime["num_simsteps"] = Int(round(parse_float_like(val_cell)))
-    elseif canonical == "start_timestep"
-        runtime["start_timestep"] = parse_optional_float(val_cell)
-    elseif canonical == "max_timestep"
-        runtime["max_timestep"] = parse_optional_float(val_cell)
-    elseif canonical == "min_timestep"
-        runtime["min_timestep"] = parse_float_like(val_cell)
-    elseif canonical == "max_halvings"
-        runtime["max_halvings"] = Int(round(parse_float_like(val_cell)))
-    elseif canonical == "max_sim_steps"
-        runtime["max_sim_steps"] = Int(round(parse_float_like(val_cell)))
-    elseif canonical == "solver"
-        runtime["solver"] = lowercase(strip(string(val_cell)))
-    elseif canonical == "timestep_increase_factor"
-        runtime["timestep_increase_factor"] = parse_float_like(val_cell)
-    elseif canonical == "newton_max_iters"
-        runtime["newton_max_iters"] = Int(round(parse_float_like(val_cell)))
-    elseif canonical == "newton_tol"
-        runtime["newton_tol"] = parse_float_like(val_cell)
-    elseif canonical == "error_factor"
-        runtime["error_factor"] = parse_float_like(val_cell)
-    elseif canonical == "slope_error_factor"
-        runtime["slope_error_factor"] = parse_float_like(val_cell)
-    elseif canonical == "penalty_value"
-        runtime["penalty_value"] = parse_float_like(val_cell)
-    elseif canonical == "adaptive_timestep"
-        runtime["adaptive_timestep"] = parse_bool_like(val_cell)
-    elseif canonical == "allow_lateral_contraction"
-        val = parse_bool_like(val_cell)
-        runtime["allow_lateral_contraction_x"] = val
-        runtime["allow_lateral_contraction_y"] = val
-        runtime["allow_lateral_contraction_z"] = val
-    elseif canonical == "plane_stress"
-        val = parse_bool_like(val_cell)
-        runtime["is_plane_stress"] = val
-        runtime["is_plane_strain"] = !val
-    elseif canonical == "plane_strain"
-        val = parse_bool_like(val_cell)
-        runtime["is_plane_stress"] = !val
-        runtime["is_plane_strain"] = val
-    elseif canonical == "allow_lateral_contraction_x"
-        runtime["allow_lateral_contraction_x"] = parse_bool_like(val_cell)
-    elseif canonical == "allow_lateral_contraction_y"
-        runtime["allow_lateral_contraction_y"] = parse_bool_like(val_cell)
-    elseif canonical == "allow_lateral_contraction_z"
-        runtime["allow_lateral_contraction_z"] = parse_bool_like(val_cell)
-    elseif canonical == "boundary_handling"
-        runtime["boundary_handling"] = parse_boundary_handling(val_cell)
-    elseif canonical == "relative_error"
-        optim["relative_error"] = parse_bool_like(val_cell)
-    elseif canonical == "save_plots"
-        output["save_plots"] = parse_bool_like(val_cell)
-    elseif canonical == "save_input_plots"
-        output["save_input_plots"] = parse_bool_like(val_cell)
-    elseif canonical == "save_csv"
-        output["save_csv"] = parse_bool_like(val_cell)
-    elseif canonical == "save_vtk"
-        output["save_vtk"] = parse_bool_like(val_cell)
-    elseif canonical == "include_targets_in_csv"
-        output["include_targets_in_csv"] = parse_bool_like(val_cell)
-    elseif canonical == "include_inputs_in_csv"
-        output["include_inputs_in_csv"] = parse_bool_like(val_cell)
-    elseif canonical == "include_mismatch_in_csv"
-        output["include_mismatch_in_csv"] = parse_bool_like(val_cell)
-    elseif canonical == "vtk_mode"
-        output["vtk_mode"] = string(val_cell)
-    elseif canonical == "preview_plot_every"
-        output["preview_plot_every"] = Int(round(parse_float_like(val_cell)))
-    end
+    # Shared Runtime/Geometry/Output table; global-only keys like `method` stay ignored per-sheet
+    apply_shared_workbook_setting!(runtime, geom, output, canonical, val_cell)
     return canonical
 end
 
@@ -309,6 +245,7 @@ function parse_experiment_sheet(filepath::String, sheetname::String, global_conf
         "Runtime" => deepcopy(get(global_config, "Runtime", Dict{String,Any}())),
         "inputs" => String[],
         "outputs" => String[],
+        "_overwritable" => get(global_config, "_overwritable", Set{String}()),
     )
 
     raw_times = Float64[]
@@ -393,6 +330,29 @@ function parse_experiment_sheet(filepath::String, sheetname::String, global_conf
 
     length(input_specs) == 1 || error("Sheet `$sheetname` must define exactly one input column, found $(length(input_specs)).")
     input_spec = only(input_specs)
+    lowercase(input_spec["kind"]) in ("disp", "strain", "force", "stress") || error("Sheet `$sheetname`: input kind `$(input_spec["kind"])` cannot drive a simulation; use Disp/Strain/Force/Stress. Poisson is a TARGET-only kind.")
+    # Poisson TARGET validation: axial+lateral pair (XY = -eps_yy/eps_xx) or single axial axis (X averages both transverse strains)
+    for spec in target_specs
+        lowercase(spec["kind"]) == "poisson" || continue
+        dir = uppercase(spec["direction"])
+        ((length(dir) == 1 && dir[1] in "XYZ") || (length(dir) == 2 && dir[1] != dir[2] && dir[1] in "XYZ" && dir[2] in "XYZ")) || error("Sheet `$sheetname`: Poisson target `$(spec["name"])` needs an axial axis or axial+lateral pair from X, Y, Z (e.g. poisson_x or poisson_xy); got `$dir`.")
+    end
+    # Masked-step INFO: factor-0 rows skip the error but still simulate; mask Poisson axial~=0 steps
+    for spec in target_specs
+        f = spec["factors"]
+        n_masked = count(x -> !isfinite(x) || iszero(x), f)
+        n_masked > 0 && push!(warnings, "INFO sheet=$sheetname target=`$(spec["name"])`: $(n_masked)/$(length(f)) steps masked by factor 0 (incl. blank cells); these steps are skipped in the error.")
+        if lowercase(spec["kind"]) == "poisson"
+            axial_ref = if lowercase(input_spec["kind"]) in ("strain", "disp") && uppercase(input_spec["direction"]) == string(uppercase(spec["direction"])[1])
+                Float64.(input_spec["values"])
+            else
+                Float64[]
+            end
+            isempty(axial_ref) && push!(warnings, "INFO sheet=$sheetname target=`$(spec["name"])`: Poisson axial axis does not match the `$(input_spec["name"])` input; ensure the input drives the axial direction.")
+            oref = findall(i -> isfinite(axial_ref[i]) && abs(axial_ref[i]) <= 1e-12 && isfinite(f[i]) && !iszero(f[i]), eachindex(axial_ref))
+            !isempty(oref) && push!(warnings, "INFO sheet=$sheetname target=`$(spec["name"])`: $(length(oref)) steps have ~zero axial input but nonzero factor (rows $(oref)); set factor 0 there to avoid ratio noise.")
+        end
+    end
     exp_conf["_loaded_data"] = df
     exp_conf["_input_spec"] = input_spec
     exp_conf["_target_specs"] = target_specs
@@ -430,9 +390,7 @@ function parse_experiment_sheet(filepath::String, sheetname::String, global_conf
         exp_conf["face_normal_axis"] = lowercase(string(direction[1]))
         exp_conf["load_component"] = lowercase(string(direction[1]))
     else
-        # Off-diagonal strain inputs such as `Strain XY` represent a
-        # macroscopic shear strain by default. The old end-displacement shear
-        # mode remains available through explicit names like `free shear XY`.
+        # Off-diagonal Strain XY means macroscopic shear; `free shear XY` keeps the legacy mode
         exp_conf["load_case"] = (is_simple || (input_spec["kind"] == "Strain" && !is_explicit_free_shear)) ? "simple_shear" : "shear"
         exp_conf["face_normal_axis"] = lowercase(string(direction[1]))
         exp_conf["load_component"] = lowercase(string(direction[2]))
@@ -447,17 +405,6 @@ function load_experiment_data_xlsx(filepath::String, sheetname::String)
     global_config = endswith(lowercase(filepath), ".xlsx") ? load_config(filepath) : Dict{String,Any}()
     exp_conf = parse_experiment_sheet(filepath, sheetname, global_config)
     return exp_conf["_loaded_data"], exp_conf["inputs"], exp_conf["outputs"]
-end
-
-function load_experiment_data(filepath::String)
-    # Legacy CSV loader
-    df = CSV.read(filepath, DataFrame; delim='\t', footerskip=0, header=false)
-    if ncol(df) == 3
-        rename!(df, [:Time, :Input, :Output])
-    else
-        @warn "Experimental data in $filepath does not have 3 columns. Using default names."
-    end
-    return df
 end
 
 function apply_exclusion(df::DataFrame, exclusions::Vector)
@@ -491,30 +438,6 @@ function interpolate_series(source_time::Vector{Float64}, source_values::Vector{
     itp = LinearInterpolation(t_uniq, y_uniq, extrapolation_bc=Interpolations.Flat())
 
     return itp.(query_time)
-end
-
-function compute_error(sim_time::Vector{Float64}, sim_output::Vector{Float64}, exp_time::Vector{Float64}, exp_output::Vector{Float64}; relative=true, metric="L2")
-    if isempty(exp_time) || isempty(sim_time)
-        return NaN
-    end
-
-    # We only interpolate the simulation onto the experimental time points
-    sim_interp = interpolate_series(sim_time, sim_output, exp_time)
-
-    diff = sim_interp .- exp_output
-    if relative
-        ref_scale = max(maximum(abs.(exp_output)), eps())
-        denom = max.(abs.(exp_output), 0.05 * ref_scale)
-        diff ./= denom
-    end
-
-    if uppercase(metric) == "L1"
-        return sum(abs.(diff)) / length(diff)
-    elseif uppercase(metric) == "L_INF" || uppercase(metric) == "LMAX"
-        return maximum(abs.(diff))
-    else # Default to L2
-        return sum(diff .^ 2) / length(diff)
-    end
 end
 
 function compute_central_difference(time::Vector{Float64}, values::Vector{Float64})

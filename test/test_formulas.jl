@@ -14,8 +14,7 @@ const FMF = FerriteMaterialFitter
     @test seval("(a + b) * 2", d) ≈ 20.0
     @test seval("pi", d) ≈ Float64(pi)
 
-    # Safety: unknown symbols, indexing, and arbitrary calls must be rejected,
-    # not executed.
+    # Safety: unknown symbols, indexing, and arbitrary calls must be rejected, not executed
     @test_throws Exception seval("unknownparam * 2", d)
     @test_throws Exception seval("G1[1]", d)
     @test_throws Exception seval("read(`somefile`)", d)

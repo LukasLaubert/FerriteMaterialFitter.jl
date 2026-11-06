@@ -1,7 +1,7 @@
 using Test
 using FerriteMaterialFitter
 using FerriteMaterialFitter: run_simulation
-using FerriteMaterials: Hooke, Hooke2D
+using FerriteSolidMechanics: Hooke, Hooke2D
 using DataFrames
 
 const E    = 100.0
@@ -130,8 +130,7 @@ end
 # Tolerances:
 # - TOL_TIGHT for analytical cases (Force/Stress, normal/Disp/Strain): exact 1.0.
 # - For shear Disp/Strain, the Fitter's reaction depends on the BCs and mesh,
-#   not on a clean analytical value. We accept any positive, finite value
-#   bounded by SHEAR_UPPER_BOUND * F_TARGET.
+#   not on a clean analytical value. We accept any positive, finite value bounded by SHEAR_UPPER_BOUND * F_TARGET
 const TOL_TIGHT         = 1e-6
 const SHEAR_UPPER_BOUND = 2.0
 
@@ -160,8 +159,7 @@ const SHEAR_UPPER_BOUND = 2.0
             @test isfinite(got)
             @test got ≈ F_TARGET atol = TOL_TIGHT
         else
-            # simple_shear / shear Disp or Strain: FEM-ground-truth value,
-            # not analytical. Just check finite, positive, bounded.
+            # Shear Disp/Strain: FEM ground truth, just check finite, positive, bounded
             @test isfinite(got)
             @test got > 0.0
             @test got < SHEAR_UPPER_BOUND * F_TARGET

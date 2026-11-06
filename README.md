@@ -9,7 +9,7 @@ output by driving [Optim.jl](https://github.com/JuliaNLSolvers/Optim.jl) or
 declared material parameters.
 
 The FEM assembly, Newton loop, and constitutive-model interface are provided by
-[FerriteMaterials.jl](https://github.com/LukasLaubert/FerriteMaterials.jl),
+[FerriteSolidMechanics.jl](https://github.com/LukasLaubert/FerriteSolidMechanics.jl),
 which is built on top of [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl).
 
 The reference data, the optimization setup, and the material model
@@ -27,13 +27,13 @@ path-dependency:
 ```julia
 using Pkg
 Pkg.develop(path = "/absolute/path/to/FerriteMaterialFitter")
-# FerriteMaterials has the same status; also add it as a path-dep:
-Pkg.develop(path = "/absolute/path/to/FerriteMaterials")
+# FerriteSolidMechanics has the same status; also add it as a path-dep:
+Pkg.develop(path = "/absolute/path/to/FerriteSolidMechanics")
 ```
 
 After this, `using FerriteMaterialFitter` works in any project that depends
 on those paths. The companion packages
-[`FerriteMaterials`](https://github.com/LukasLaubert/FerriteMaterials.jl)
+[`FerriteSolidMechanics`](https://github.com/LukasLaubert/FerriteSolidMechanics.jl)
 and the upstream [`Ferrite`](https://github.com/Ferrite-FEM/Ferrite.jl)
 library will be resolved automatically.
 
@@ -178,7 +178,7 @@ Exported by `FerriteMaterialFitter`:
   across all targets of one reference data set, including the value-error and (when
   `slope_error_factor > 0`) the slope-error terms.
 
-Re-exported from `FerriteMaterials` for convenience:
+Re-exported from `FerriteSolidMechanics` for convenience:
 
 - `AbstractMaterial`, `AbstractMaterialState`, `NoState`
 - `is_linear`, `create_state`, `update_state!`, `deformation_gradient`
@@ -190,10 +190,10 @@ Re-exported from `FerriteMaterials` for convenience:
 If you are using a material that is not in the bundled registry, pass your own
 `material_builder` to `run_optimization`. The builder receives a `Dict` of
 parameter name → value (already populated from the material sheet) and must
-return an `AbstractMaterial` instance compatible with `FerriteMaterials`:
+return an `AbstractMaterial` instance compatible with `FerriteSolidMechanics`:
 
 ```julia
-using FerriteMaterials
+using FerriteSolidMechanics
 my_builder(p::Dict) = MyMaterial(p["k1"], p["k2"], p["n"])
 
 run_optimization(xlsx_path; material_builder = my_builder)

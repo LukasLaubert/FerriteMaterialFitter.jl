@@ -38,8 +38,8 @@ function finalize_run_results_dir(run_dir::String, run_kind::String, start_stamp
     end_stamp = Dates.format(now(), dateformat"yyyymmddTHHMMSS")
     final_dir = joinpath(dirname(run_dir), "results_$(run_kind)_$(start_stamp)_$(end_stamp)")
     
-    # On Windows, file handles can sometimes linger for a few ms after closing.
-    # We retry a few times and force GC to be sure.
+    # On Windows, file handles can sometimes linger for a few ms after closing
+    # We retry a few times and force GC to be sure
     success = false
     max_retries = 5
     for attempt in 1:max_retries
@@ -184,14 +184,10 @@ function load_experiments_for_config(config_path::String, config::Dict, state::O
     else
         for (exp_name, exp_conf) in get(config, "Experiments", Dict())
             exp_conf["_name"] = exp_name
-            df = load_experiment_data(exp_conf["data_file"])
-            exp_conf["_loaded_data"] = df
-            exp_conf["total_time"] = Float64(df.Time[end])
-            exp_conf["n_timesteps"] = nrow(df) - 1
+            haskey(exp_conf, "_target_specs") || error("TOML experiment `$exp_name` has no `_target_specs`; TOML configs with legacy `data_file` CSV loading are no longer supported — use xlsx workbooks.")
+            exp_conf["total_time"] = Float64(get(exp_conf, "total_time", 1.0))
             push!(experiments, exp_conf)
-            total_time = exp_conf["total_time"]
-            n_timesteps = exp_conf["n_timesteps"]
-            append_progress_log(state, "Loaded experiment name=$exp_name total_time=$total_time n_timesteps=$n_timesteps")
+            append_progress_log(state, "Loaded experiment name=$exp_name total_time=$(exp_conf["total_time"])")
         end
     end
 
@@ -246,25 +242,7 @@ function material_params_for_config(params::Dict{String,Float64}, config::Dict)
     geom = get(get(config, "Model", Dict()), "Geometry", Dict())
     runtime = get(config, "Runtime", Dict())
     is_2d = get(geom, "is_2d", false)
-    is_plane_stress = true
-
-    if is_2d
-        if haskey(runtime, "is_plane_stress")
-            is_plane_stress = runtime["is_plane_stress"]
-        elseif haskey(runtime, "is_plane_strain")
-            is_plane_stress = !runtime["is_plane_strain"]
-        else
-            dropped_axis = get(geom, "dropped_axis", 3)
-            if dropped_axis == 1 && !get(runtime, "allow_lateral_contraction_x", true)
-                is_plane_stress = false
-            elseif dropped_axis == 2 && !get(runtime, "allow_lateral_contraction_y", true)
-                is_plane_stress = false
-            elseif dropped_axis == 3 && !get(runtime, "allow_lateral_contraction_z", true)
-                is_plane_stress = false
-            end
-        end
-    end
-
+    is_plane_stress = resolve_is_plane_stress(geom, runtime)
     mat_params["is_2d"] = is_2d ? 1.0 : 0.0
     mat_params["is_plane_stress"] = is_plane_stress ? 1.0 : 0.0
     return mat_params
@@ -275,8 +253,8 @@ function validate_material_builder!(config::Dict, material_builder::Function; pa
     model_name = get(config, "_material_model_name", get(config, "_material_registry_key", "?"))
     try
         mat = material_builder(material_params_for_config(params, config))
-        if !(mat isa FerriteMaterials.AbstractMaterial)
-            error("builder returned $(typeof(mat)); expected FerriteMaterials.AbstractMaterial")
+        if !(mat isa FerriteSolidMechanics.AbstractMaterial)
+            error("builder returned $(typeof(mat)); expected FerriteSolidMechanics.AbstractMaterial")
         end
     catch err
         error("Material preflight failed for `$model_name`: $(sprint(showerror, err))")
@@ -303,8 +281,9 @@ function log_startup_overview(config::Dict, experiments::Vector{Dict}, names::Ve
     push!(lines, "--- Configuration ---")
     opt = get(config, "Optimization", Dict())
     push!(lines, "  Method:            $(get(opt, "method", "ParticleSwarm"))")
-    push!(lines, "  Max iterations:    $(get(opt, "max_iter", "N/A"))")
-    push!(lines, "  Pop size:          $(get(opt, "pop_size", "N/A"))")
+    push!(lines, "  Max iterations:    $(get(opt, "max_iter", "N/A")) (PSO/BBO: generations; NelderMead/Fminbox: Optim iterations)")
+    push!(lines, "  Pop size:          $(get(opt, "pop_size", "N/A")) (PSO/BlackBoxOptim only)")
+    push!(lines, "  Seed:              $(get(opt, "seed", 0)) (0 = nondeterministic optimizer sampling)")
     push!(lines, "  CPU Threads Avail: $(Threads.nthreads())")
 
     runtime = get(config, "Runtime", Dict())
@@ -330,7 +309,7 @@ function log_startup_overview(config::Dict, experiments::Vector{Dict}, names::Ve
     push!(lines, "  Element type:      $element_family ($(concrete_element_type_name(element_family, get(geom, "is_2d", false))))")
 
     out_cfg = get(config, "Output", Dict())
-    push!(lines, "  VTK mode:          $(get(out_cfg, "vtk_mode", "full"))")
+    push!(lines, "  VTK mode:          $(get(out_cfg, "vtk_mode", "final"))")
     push!(lines, "  Save plots:        $(get(out_cfg, "save_plots", true))")
     push!(lines, "  Save CSV:          $(get(out_cfg, "save_csv", true))")
     push!(lines, "  Save VTK:          $(get(out_cfg, "save_vtk", true))")
@@ -512,9 +491,8 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
     apply_formulas!(params, config)
 
 
-    # 3. Simulate and compute error for each experiment.
-    # For a single load case, avoid nested threading because some optimization
-    # backends already parallelize candidate evaluations.
+    # 3. Simulate and compute error for each experiment
+    # Single load case: no nested threading, backends already parallelize candidates
     penalty_value = get(get(config, "Runtime", Dict()), "penalty_value", 1e9)
     errors = zeros(length(experiments))
     # Thread-safe buffer for results
@@ -523,8 +501,9 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
 
     evaluate_experiment! = function (i)
         exp_config = experiments[i]
-        # Use penalty (scaled by a small random jitter to prevent flat landscapes for Nelder Mead)
-        err = penalty_value + rand(Random.default_rng()) * 1e3
+        # Deterministic penalty nudge (+1..1e3 by eval id): breaks flat plateaus for
+        # Nelder-Mead without RNG so repeated runs give identical histories
+        err = penalty_value + min(1e3, 1.0 + 1e-3 * iter_val)
 
         try
             result = run_simulation(params, exp_config, model_config, material_builder, setup_builder; penalty_mode=true, eval_id=iter_val)
@@ -538,7 +517,7 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
                     Inf
                 end
                 record_partial_failed_candidate!(state, exp_config["_name"], partial_error, params, config)
-                errors[i] = penalty_value + rand(Random.default_rng()) * 1e3
+                errors[i] = penalty_value + min(1e3, 1.0 + 1e-3 * iter_val)
                 return
             end
 
@@ -557,7 +536,7 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
         errors[i] = err
     end
 
-    # Parallel execution natively queued across available CPU threads.
+    # Parallel execution natively queued across available CPU threads
     try
         if length(experiments) == 1
             evaluate_experiment!(1)
@@ -711,6 +690,11 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     # Optimization Engine Setup
     method = config["Optimization"]["method"]
     max_iter = config["Optimization"]["max_iter"]
+    seed = Int(get(config["Optimization"], "seed", 0))
+    if seed != 0
+        Random.seed!(seed)
+        append_progress_log(state, "Global RNG seeded with seed=$seed for stochastic optimizer sampling.")
+    end
 
     best_params = copy(x0)
     best_error = Inf
@@ -727,10 +711,8 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     preview_plot_every = Int(get(get(config, "Output", Dict()), "preview_plot_every", 0))
     last_snapshot_error = Ref(Inf)
 
-    # Graceful stop signal that also works in multithreaded runs, where Ctrl+C
-    # may be delivered to a worker thread with no handler and crash the process:
-    # creating a `STOP` file in the run's output directory ends the optimization
-    # through the same best-so-far finalization as Ctrl+C.
+    # STOP file in the output dir ends optimization via best-so-far finalization (Ctrl+C-safe)
+    # (legacy alias of the Nina/Carola stop-file protocol)
     stop_file = joinpath(out_dir, "STOP")
     println("To stop the run gracefully at any time, create the file: $stop_file")
 
@@ -893,7 +875,7 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     end
     apply_formulas!(best_params_dict, config)
 
-    # Checked QP mode: verify the single-point path against full FE at the optimum.
+    # Checked QP mode: verify QP against full FE at the optimum
     final_check_qp_solver(experiments, config, material_builder, setup_builder, state, best_params_dict)
 
     best_params_path = joinpath(out_dir, "best_parameters.toml")
@@ -904,7 +886,9 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     # Clean up intermediate_best.toml — no longer needed after the final file is written
     snap_path = joinpath(out_dir, "intermediate_best.toml")
     isfile(snap_path) && rm(snap_path; force=true)
-    if interrupted && isempty(best_results_tracker[])
+    # On interrupt with no finished candidate, re-run best-so-far once so the final VTK snapshot exists
+    wants_vtk = get(get(config, "Output", Dict()), "save_vtk", true)
+    if interrupted && isempty(best_results_tracker[]) && !wants_vtk
         @warn "No completed candidate results are available after interrupt; skipping final result export."
         append_progress_log(state, "Skipped final export after interrupt because no completed candidate results were available.")
     else

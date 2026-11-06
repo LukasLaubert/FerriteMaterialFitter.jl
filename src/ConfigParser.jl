@@ -5,7 +5,9 @@ const CONFIG_KEY_ALIASES = Dict(
     "method" => ("method", "optimization_method", "optimizer", "optimization method"),
     "max_iterations" => ("max_iterations", "max_iter", "iterations", "max iterations"),
     "pop_size" => ("pop_size", "population_size", "swarm_size", "particles", "population", "swarm size", "pop size"),
-    "relative_error" => ("relative_error", "use_relative_error", "relative error"),
+    "force_sign" => ("force_sign", "force sign", "reaction_sign", "reaction sign"),
+    "seed" => ("seed", "random_seed", "rng_seed", "random seed"),
+    "poisson_eps" => ("poisson_eps", "poisson epsilon", "poisson_tol", "poisson tolerance"),
     "save_best_every" => ("save_best_every", "save best every", "snapshot_every"),
     "save_best_mode" => ("save_best_mode", "save best mode", "snapshot_mode"),
     "save_plots" => ("save_plots", "plots", "save plots"),
@@ -317,6 +319,19 @@ function lookup_alias(name::AbstractString, alias_map::Dict{String,<:Tuple})
     return nothing
 end
 
+"""Shared 2D plane-stress resolution: explicit flags win, else the dropped axis
+contraction flag decides (locked => plane strain). Used by Optimizer,
+SimulationRunner and material preflight so the three stay consistent."""
+function resolve_is_plane_stress(geom::Dict, runtime::Dict)::Bool
+    get(geom, "is_2d", false) || return true
+    haskey(runtime, "is_plane_stress") && return Bool(runtime["is_plane_stress"])
+    haskey(runtime, "is_plane_strain") && return !Bool(runtime["is_plane_strain"])
+    dropped_axis = get(geom, "dropped_axis", 3)
+    dropped_axis == 1 && return Bool(get(runtime, "allow_lateral_contraction_x", true))
+    dropped_axis == 2 && return Bool(get(runtime, "allow_lateral_contraction_y", true))
+    return Bool(get(runtime, "allow_lateral_contraction_z", true))
+end
+
 function material_registry_key(sheetname::String)
     norm = normalize_text(replace(sheetname, ".jl" => ""))
     for key in keys(MATERIAL_MODEL_REGISTRY)
@@ -342,44 +357,12 @@ function supported_material_sheets(sheetnames::Vector{String})
     return matches
 end
 
-function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, value)
-    opt = config["Optimization"]
-    out = config["Output"]
-    model = config["Model"]
-    geom = model["Geometry"]
-    runtime = config["Runtime"]
-
-    if canonical == "method"
-        opt["method"] = string(value)
-    elseif canonical == "max_iterations"
-        opt["max_iter"] = Int(round(parse_float_like(value)))
-    elseif canonical == "pop_size"
-        opt["pop_size"] = Int(round(parse_float_like(value)))
-    elseif canonical == "relative_error"
-        opt["relative_error"] = parse_bool_like(value)
-    elseif canonical == "save_best_every"
-        opt["save_best_every"] = Int(round(parse_float_like(value)))
-    elseif canonical == "save_best_mode"
-        opt["save_best_mode"] = string(value)
-    elseif canonical == "save_plots"
-        out["save_plots"] = parse_bool_like(value)
-    elseif canonical == "save_input_plots"
-        out["save_input_plots"] = parse_bool_like(value)
-    elseif canonical == "save_csv"
-        out["save_csv"] = parse_bool_like(value)
-    elseif canonical == "save_vtk"
-        out["save_vtk"] = parse_bool_like(value)
-    elseif canonical == "include_targets_in_csv"
-        out["include_targets_in_csv"] = parse_bool_like(value)
-    elseif canonical == "include_inputs_in_csv"
-        out["include_inputs_in_csv"] = parse_bool_like(value)
-    elseif canonical == "include_mismatch_in_csv"
-        out["include_mismatch_in_csv"] = parse_bool_like(value)
-    elseif canonical == "vtk_mode"
-        out["vtk_mode"] = string(value)
-    elseif canonical == "preview_plot_every"
-        out["preview_plot_every"] = Int(round(parse_float_like(value)))
-    elseif canonical == "num_simsteps"
+"""Shared Runtime/Geometry/Output setter for global (`config` sheet) and per-experiment
+sheet settings. Returns `true` when `canonical` was handled. Global-only keys
+(`method`, `seed`, …) live in `apply_workbook_setting!`; per-sheet callers
+silently ignore those so unknown-to-them keys keep their previous behavior."""
+function apply_shared_workbook_setting!(runtime::Dict, geom::Dict, output::Dict, canonical::String, value)::Bool
+    if canonical == "num_simsteps"
         runtime["num_simsteps"] = Int(round(parse_float_like(value)))
     elseif canonical == "start_timestep"
         runtime["start_timestep"] = parse_optional_float(value)
@@ -403,16 +386,12 @@ function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, va
         runtime["error_factor"] = parse_float_like(value)
     elseif canonical == "slope_error_factor"
         runtime["slope_error_factor"] = parse_float_like(value)
-    elseif canonical == "dimensions"
-        geom["dimensions"] = parse_dimensions_value(value)
-    elseif canonical == "num_elements"
-        geom["nels"] = parse_dimensions_value(value; integers=true)
-    elseif canonical == "interpolation_order"
-        geom["interpolation_order"] = Int(round(parse_float_like(value)))
-    elseif canonical == "element_type"
-        geom["element_type"] = parse_element_type_value(value)
     elseif canonical == "penalty_value"
         runtime["penalty_value"] = parse_float_like(value)
+    elseif canonical == "force_sign"
+        runtime["force_sign"] = parse_float_like(value)
+    elseif canonical == "poisson_eps"
+        runtime["poisson_eps"] = parse_float_like(value)
     elseif canonical == "adaptive_timestep"
         runtime["adaptive_timestep"] = parse_bool_like(value)
     elseif canonical == "allow_lateral_contraction"
@@ -436,6 +415,58 @@ function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, va
         runtime["allow_lateral_contraction_z"] = parse_bool_like(value)
     elseif canonical == "boundary_handling"
         runtime["boundary_handling"] = parse_boundary_handling(value)
+    elseif canonical == "dimensions"
+        geom["dimensions"] = parse_dimensions_value(value)
+    elseif canonical == "num_elements"
+        geom["nels"] = parse_dimensions_value(value; integers=true)
+    elseif canonical == "interpolation_order"
+        geom["interpolation_order"] = Int(round(parse_float_like(value)))
+    elseif canonical == "element_type"
+        geom["element_type"] = parse_element_type_value(value)
+    elseif canonical == "save_plots"
+        output["save_plots"] = parse_bool_like(value)
+    elseif canonical == "save_input_plots"
+        output["save_input_plots"] = parse_bool_like(value)
+    elseif canonical == "save_csv"
+        output["save_csv"] = parse_bool_like(value)
+    elseif canonical == "save_vtk"
+        output["save_vtk"] = parse_bool_like(value)
+    elseif canonical == "include_targets_in_csv"
+        output["include_targets_in_csv"] = parse_bool_like(value)
+    elseif canonical == "include_inputs_in_csv"
+        output["include_inputs_in_csv"] = parse_bool_like(value)
+    elseif canonical == "include_mismatch_in_csv"
+        output["include_mismatch_in_csv"] = parse_bool_like(value)
+    elseif canonical == "vtk_mode"
+        output["vtk_mode"] = string(value)
+    elseif canonical == "preview_plot_every"
+        output["preview_plot_every"] = Int(round(parse_float_like(value)))
+    else
+        return false
+    end
+    return true
+end
+
+function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, value)
+    opt = config["Optimization"]
+    out = config["Output"]
+    model = config["Model"]
+    geom = model["Geometry"]
+    runtime = config["Runtime"]
+
+    if canonical == "method"
+        opt["method"] = string(value)
+    elseif canonical == "max_iterations"
+        opt["max_iter"] = Int(round(parse_float_like(value)))
+    elseif canonical == "pop_size"
+        opt["pop_size"] = Int(round(parse_float_like(value)))
+    elseif canonical == "seed"
+        opt["seed"] = Int(round(parse_float_like(value)))
+    elseif canonical == "save_best_every"
+        opt["save_best_every"] = Int(round(parse_float_like(value)))
+    elseif canonical == "save_best_mode"
+        opt["save_best_mode"] = string(value)
+    elseif apply_shared_workbook_setting!(runtime, geom, out, canonical, value)
     else
         error("Unsupported workbook config key `$canonical`.")
     end
@@ -480,8 +511,7 @@ function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String)
         geom["dropped_axis"] = dropped_axis
         geom["kept_axes"] = kept
 
-        # We promote the 0 to a 1 in nels/dims so that 3D-style scaling stays well-defined;
-        # the is_2d=true flag makes build_fe_setup choose the configured 2D element.
+        # Promote 0 to 1 in nels/dims to keep 3D-style scaling defined; is_2d=true selects the 2D element
         dims[dropped_axis] = 1.0
         nels[dropped_axis] = 1
 
@@ -502,6 +532,8 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
     size(data, 2) < 2 && return
     unknown = String[]
     seen_keys = Set{String}()
+    overwritable = Set{String}()
+    has_overwrite_col = size(data, 2) >= 4
     for row in axes(data, 1)
         key_cell = data[row, 1]
         val_cell = data[row, 2]
@@ -512,6 +544,12 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
         if isnothing(canonical)
             push!(unknown, "config!A$row=`$(key_cell)`")
             continue
+        end
+        if has_overwrite_col && !is_blank_cell(data[row, 4])
+            try
+                parse_bool_like(data[row, 4]) && push!(overwritable, canonical)
+            catch
+            end
         end
         if is_blank_cell(val_cell)
             continue
@@ -530,6 +568,7 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
         end
     end
     config["_unknown_config_keys"] = unknown
+    config["_overwritable"] = overwritable
     analyze_2d_geometry!(config["Model"]["Geometry"], "Global Config")
 
     # Validate optimization method
@@ -717,7 +756,7 @@ function default_workbook_config(filepath::String)
             "method" => "ParticleSwarm",
             "max_iter" => 20,
             "pop_size" => 16,
-            "relative_error" => false,
+            "seed" => 0,
         ),
         "Output" => Dict{String,Any}(
             "save_plots" => true,
@@ -727,7 +766,7 @@ function default_workbook_config(filepath::String)
             "include_targets_in_csv" => true,
             "include_inputs_in_csv" => true,
             "include_mismatch_in_csv" => true,
-            "vtk_mode" => "full",
+            "vtk_mode" => "final",
             "preview_plot_every" => 0,
         ),
         "Model" => Dict{String,Any}(
@@ -754,6 +793,8 @@ function default_workbook_config(filepath::String)
             "adaptive_timestep" => true,
             "allow_lateral_contraction" => true,
             "boundary_handling" => "minimal_anchor",
+            "force_sign" => -1.0,
+            "poisson_eps" => 1e-12,
         ),
         "Experiments" => Dict{String,Any}(),
     )
@@ -788,11 +829,7 @@ function load_config(filepath::String)
     return config
 end
 
-# Operators/functions a `set by` formula may use. Formulas are arithmetic
-# expressions over other parameters; nothing else (assignment, indexing, arbitrary
-# calls) is permitted. Restricting to this whitelist and interpreting the parsed
-# expression avoids `eval`ing workbook text as code, and evaluating the parsed tree
-# directly (rather than an `eval`ed closure) removes the per-call `invokelatest`.
+# Set-by formulas: arithmetic over other parameters only, parsed and interpreted (no eval, no invokelatest)
 const _FORMULA_ALLOWED_CALLS = Dict{Symbol,Function}(
     :+ => (+), :- => (-), :* => (*), :/ => (/), :^ => (^), :% => (%),
     :min => min, :max => max, :abs => abs, :sqrt => sqrt, :cbrt => cbrt,

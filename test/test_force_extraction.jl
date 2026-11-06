@@ -1,7 +1,7 @@
 using Test
 using FerriteMaterialFitter
 using FerriteMaterialFitter: run_simulation
-using FerriteMaterials: Hooke, Hooke2D
+using FerriteSolidMechanics: Hooke, Hooke2D
 using DataFrames
 using Printf
 

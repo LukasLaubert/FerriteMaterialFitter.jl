@@ -1,10 +1,10 @@
 using Test
 using FerriteMaterialFitter
 using FerriteMaterialFitter: run_simulation, run_qp_simulation, default_build_fe_setup
-using FerriteMaterials: Hooke
+using FerriteSolidMechanics: Hooke
 using DataFrames
 
-# Analytic Hooke oracle (mirrors test_all_load_cases).
+# Analytic Hooke oracle (mirrors test_all_load_cases)
 const E    = 100.0
 const nu   = 0.3
 const G    = E / (2 * (1 + nu))
@@ -60,7 +60,7 @@ function run_last(exp)
 end
 
 @testset "QP solver routes and matches analytic Hooke" begin
-    # The dispatch must actually pick the QP path for these configs.
+    # The dispatch must actually pick the QP path for these configs
     @test FerriteMaterialFitter.use_qp_solver(
         qp_exp(load_case="normal", control="Strain", peak=STRAIN_NORM, input_kind="Strain",
                face_normal_axis="x", load_component="x", output_direction="X",
@@ -90,8 +90,7 @@ end
     end
 
     @testset "simple shear routes to FE (not QP)" begin
-        # A single material point cannot reproduce the inhomogeneous FE simple-shear
-        # field, so QP declines it and the FE path runs instead.
+        # QP declines inhomogeneous simple shear; the FE path runs instead
         exp = qp_exp(load_case="simple_shear", control="Strain", peak=SHEAR_STRAIN, input_kind="Strain",
             face_normal_axis="x", load_component="y", output_direction="XY",
             output_kind="Stress", output_label="XY")
@@ -101,7 +100,7 @@ end
     end
 
     @testset "QP matches FE within discretization" begin
-        # Same config, QP vs FE, should agree closely for this homogeneous case.
+        # Same config, QP vs FE, should agree closely for this homogeneous case
         base = (load_case="normal", control="Strain", peak=STRAIN_NORM, input_kind="Strain",
                 face_normal_axis="x", load_component="x", output_direction="X",
                 output_kind="Stress", output_label="X")
@@ -128,17 +127,17 @@ end
     )
     state = FMF.OptimizationState()
 
-    # Plain `qp` is trusted: the startup calibration must not touch it.
+    # Plain `qp` is trusted: the startup calibration must not touch it
     exps = Dict[qp_exp(; base..., solver="qp")]
     FMF.calibrate_qp_solver!(exps, config, qp_material_builder, default_build_fe_setup, state)
     @test exps[1]["Runtime"]["solver"] == "qp"
 
-    # `qp_checked` is validated and (matching for Hooke) kept on the QP path.
+    # `qp_checked` is validated and (matching for Hooke) kept on the QP path
     exps = Dict[qp_exp(; base..., solver="qp_checked")]
     FMF.calibrate_qp_solver!(exps, config, qp_material_builder, default_build_fe_setup, state)
     @test exps[1]["Runtime"]["solver"] == "qp_checked"
 
-    # The final check runs cleanly at given best-fit parameters for a matching case.
+    # The final check runs cleanly at given best-fit parameters for a matching case
     FMF.final_check_qp_solver(exps, config, qp_material_builder, default_build_fe_setup, state, params_hooke())
     @test exps[1]["Runtime"]["solver"] == "qp_checked"   # reporting only, never rewrites
 end

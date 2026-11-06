@@ -1,22 +1,8 @@
 # QPSolver.jl
-# Homogeneous single-quadrature-point calibration driver.
+# Homogeneous single-quadrature-point calibration driver
 #
-# For a uniaxial ("normal") homogeneous load case, the FE solution on a uniform box
-# mesh is a constant field, so the whole grid/assembly/solve can be replaced by
-# driving the constitutive model at a single material point via
-# `FerriteMaterials.material_response` and solving the lateral (and, under
-# force/stress control, the axial) mixed stress/strain control locally. This avoids
-# building a grid and assembling and solving a global system on every objective
-# evaluation.
-#
-# It is opt-in per run via the `solver = qp` workbook setting (global or per data
-# sheet) and only for the built-in homogeneous box setup. Because a single material
-# point cannot reproduce every material's FE result exactly (history-dependent
-# finite-strain models can follow a different path), the optimizer validates the QP
-# path against one FE run at the start parameters per experiment and only keeps QP
-# where they agree (see `calibrate_qp_solver!`); otherwise it silently falls back to
-# the full FE path. Outputs use the same measures as the FE path: Cauchy stress,
-# small symmetric-gradient strain, and nominal reaction force.
+# Single-point shortcut for uniaxial load cases: constant FE field, so drive the model at one point
+# Opt-in via `solver = qp`; kept only where QP matches one FE run at the start parameters, else silent FE fallback
 
 using Tensors
 using LinearAlgebra
@@ -26,17 +12,13 @@ const _QP_SOLVER_ALIASES = Set((
     "homogeneous", "homogeneous_qp", "0d", "zerod",
 ))
 
-# Third solver mode: single-point fitting cross-validated against full FE — per
-# experiment at the start parameters (with fallback to FE on mismatch, see
-# `calibrate_qp_solver!`) and once more at the final best-fit parameters
-# (`final_check_qp_solver`). Plain `qp` skips both checks and trusts the user.
+# `qp_checked`: QP cross-validated against FE at start parameters (fallback) and at the best fit (loud)
 const _QP_CHECKED_ALIASES = Set((
     "qp_checked", "qpchecked", "qp_check", "qpcheck", "checked",
     "qp_validated", "qpvalidated", "validated", "qp_fe", "qpfe", "qp+check",
 ))
 
-# Normalize like the rest of the workbook parsing: case-insensitive and tolerant
-# of space/hyphen vs underscore (`QP Checked` == `qp_checked`).
+# Case-insensitive solver names; spaces/hyphens equal underscores
 _solver_value(runtime::Dict) =
     replace(lowercase(strip(string(get(runtime, "solver", "fe")))), r"[\s\-]+" => "_")
 _solver_is_qp_checked(runtime::Dict) = _solver_value(runtime) in _QP_CHECKED_ALIASES
@@ -71,31 +53,29 @@ function use_qp_solver(exp_config::Dict, setup_builder::Function)
 end
 
 _qp_recoverable(err) =
-    err isa FerriteMaterials.LocalAssemblyFailure || err isa DomainError ||
+    err isa FerriteSolidMechanics.LocalAssemblyFailure || err isa DomainError ||
     err isa LinearAlgebra.SingularException || err isa AssertionError
 
 # Store the trial result of material_response per its documented forms (see the
-# FerriteMaterials interface): the passed state itself -> nothing to do; a
-# replacement AbstractMaterialState -> use it; a snapshot -> set_trial!.
+# Passed state -> keep; replacement state -> use; snapshot -> set_trial!
 function _qp_store_trial(working, new)
     new === working && return working
-    if new isa FerriteMaterials.AbstractMaterialState
+    if new isa FerriteSolidMechanics.AbstractMaterialState
         return new
     end
-    FerriteMaterials.set_trial!(working, new)
+    FerriteSolidMechanics.set_trial!(working, new)
     return working
 end
 
-# Evaluate the material at a diagonal strain/deformation state. `d` holds diagonal
-# strains (small strain) or diagonal stretches (finite strain).
-# Returns (ok, tangent, working, σ_cauchy, σ_nominal).
+# Diagonal small strains or finite stretches in `d`
+# Returns (ok, tangent, working, σ_cauchy, σ_nominal)
 function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector{Float64}, cache)
-    cp = FerriteMaterials.copy_state!(working, committed)
-    cp isa FerriteMaterials.AbstractMaterialState && (working = cp)
+    cp = FerriteSolidMechanics.copy_state!(working, committed)
+    cp isa FerriteSolidMechanics.AbstractMaterialState && (working = cp)
     if smallstrain
         ε = SymmetricTensor{2,3}((i, j) -> i == j ? d[i] : 0.0)
         try
-            σ, C, new = FerriteMaterials.material_response(mat, ε, working, dt, cache)
+            σ, C, new = FerriteSolidMechanics.material_response(mat, ε, working, dt, cache)
             working = _qp_store_trial(working, new)
             return true, C, working, σ, σ
         catch err
@@ -105,7 +85,7 @@ function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector
     else
         F = Tensor{2,3}((i, j) -> i == j ? d[i] : 0.0)
         try
-            P, A, new = FerriteMaterials.material_response(mat, F, working, dt, cache)
+            P, A, new = FerriteSolidMechanics.material_response(mat, F, working, dt, cache)
             working = _qp_store_trial(working, new)
             σc = (P ⋅ transpose(F)) / det(F)
             return true, A, working, σc, P
@@ -116,15 +96,8 @@ function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector
     end
 end
 
-# Solve one committed->trial uniaxial step. Returns (ok, H, σ_cauchy, σ_nominal,
-# working), where H is the diagonal displacement gradient of the imposed homogeneous
-# field. Isotropic response keeps the state diagonal, so only diagonal components are
-# unknowns: the free-lateral axes (nominal stress = 0) and, under force/stress
-# control, the axial component (nominal stress = target). `d_guess` warm-starts the
-# Newton from the previous accepted step's solution (matching the FE global Newton,
-# which continues from the previous converged field); without it the iteration
-# restarts from the undeformed state every step and dies at large strain on
-# softening materials.
+# One committed-to-trial uniaxial step; unknowns are the free-lateral axes plus the axial axis under force control
+# Warm-start Newton from the previous step like the FE global Newton does
 function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_control::Bool,
     a::Int, laterals::Vector{Int}, lateral_free, driven_strain::Float64, Paa_target::Float64,
     newton_max_iters::Int, newton_tol::Float64, cache; d_guess::Union{Nothing,Vector{Float64}}=nothing)
@@ -160,9 +133,7 @@ function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_co
             return false, zero(Tensor{2,3}), σc, Pn, working
         end
 
-        # Damped update with backtracking line search: keep finite-strain stretches
-        # positive, and only accept an update that reduces the residual (or already
-        # meets the tolerance) — plain full steps overshoot on softening branches.
+        # Damped Newton: keep stretches positive, accept only residual-decreasing updates
         λ = 1.0
         if !smallstrain
             for (k, ak) in enumerate(unknown)
@@ -195,9 +166,7 @@ function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_co
     return false, zero(Tensor{2,3}), σc, Pn, working
 end
 
-# Append the outputs for one converged step, matching the FE `extract_outputs!`
-# measures: Cauchy stress components, small symmetric-gradient strain components,
-# and nominal reaction force (or the applied load echoed back under force control).
+# Append one converged step with the FE measures (Cauchy stress, small strain, nominal force)
 function _qp_extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::Dict,
     H, σ_cauchy, σ_nominal, input_val::Float64, A0::Float64, L0::Float64,
     normal_idx::Int, control::String)
@@ -212,6 +181,12 @@ function _qp_extract_outputs!(store::Dict{String,Vector{Float64}}, exp_config::D
             push!(store[name], tensor_component_value(σ_cauchy, direction))
         elseif kind == "strain"
             push!(store[name], tensor_component_value(strain, direction))
+        elseif kind == "poisson"
+            eps = Float64(get(get(exp_config, "Runtime", Dict{String,Any}()), "poisson_eps", 1e-12))
+            dir = uppercase(direction)
+            ax_val = Float64(tensor_component_value(strain, lowercase(string(dir[1])) ^ 2))
+            lat_val = length(dir) == 1 ? sum(Float64(tensor_component_value(strain, lowercase(string(c)) ^ 2)) for c in "XYZ" if c != dir[1]) / 2 : Float64(tensor_component_value(strain, lowercase(string(dir[2])) ^ 2))
+            push!(store[name], poisson_ratio_value(ax_val, lat_val, eps))
         elseif kind == "force"
             out_axis = lowercase(string(direction[end]))
             out_idx = AXIS_TO_INDEX[out_axis]
@@ -253,8 +228,8 @@ function run_qp_simulation(
     dims = Float64.(get(geom, "dimensions", [1.0, 1.0, 1.0]))
 
     face_normal_axis = lowercase(string(get(exp_config, "face_normal_axis", "x")))
-    control = string(get(exp_config, "control", "Disp"))
-    force_control = control in ("Force", "Stress")
+    control = lowercase(string(get(exp_config, "control", "Disp")))
+    force_control = control in ("force", "stress")
 
     a = AXIS_TO_INDEX[face_normal_axis]
     laterals = [i for i in 1:3 if i != a]
@@ -262,13 +237,13 @@ function run_qp_simulation(
     lateral_free = ntuple(i -> get(runtime, "allow_lateral_contraction_$(axis_names[i])", true), 3)
     L0, A0 = compute_L0_A0(dims, a)
 
-    # Build the 3D material once (QP is 3D-only; no plane wrappers here).
+    # Build the 3D material once (QP is 3D-only; no plane wrappers here)
     mat_params = copy(params)
     mat_params["is_2d"] = 0.0
     mat_params["is_plane_stress"] = 1.0
     mat = material_builder(mat_params)
-    smallstrain = FerriteMaterials.kinematics(mat) isa FerriteMaterials.SmallStrain
-    cache = FerriteMaterials.allocate_material_cache(mat)
+    smallstrain = FerriteSolidMechanics.kinematics(mat) isa FerriteSolidMechanics.SmallStrain
+    cache = FerriteSolidMechanics.allocate_material_cache(mat)
 
     committed = create_state(mat)
     working = create_state(mat)
@@ -310,8 +285,8 @@ function run_qp_simulation(
         while !success
             end_time = current_time + dt
             input_val = input_value_at(exp_config, end_time)
-            driven_strain = control == "Disp" ? input_val / L0 : input_val   # Strain: engineering strain
-            Paa_target = control == "Force" ? input_val / A0 : (control == "Stress" ? input_val : 0.0)
+            driven_strain = control == "disp" ? input_val / L0 : input_val   # Strain: engineering strain
+            Paa_target = control == "force" ? input_val / A0 : (control == "stress" ? input_val : 0.0)
 
             ok, H, σc, Pn, working = _qp_solve_step(mat, committed, working, dt, smallstrain,
                 force_control, a, laterals, lateral_free, driven_strain, Paa_target,
@@ -323,8 +298,8 @@ function run_qp_simulation(
                 step_sigma = σc
                 step_nominal = Pn
                 d_prev = Float64[H[i, i] + (smallstrain ? 0.0 : 1.0) for i in 1:3]
-                us = FerriteMaterials.update_state!(working)
-                committed = us isa FerriteMaterials.AbstractMaterialState ? us : working
+                us = FerriteSolidMechanics.update_state!(working)
+                committed = us isa FerriteSolidMechanics.AbstractMaterialState ? us : working
                 working = create_state(mat)
                 next_dt = accept_step!(controller, dt)
             else
@@ -360,8 +335,7 @@ function run_qp_simulation(
     return_diagnostics ? (times, inputs, sim_outputs, Dict{String,Any}("qp" => true)) : (times, inputs, sim_outputs)
 end
 
-# Compare two output series at a few sampled times; QP and FE take different
-# adaptive steps, so sample by interpolation rather than by index.
+# Compare series by interpolation since QP and FE take different steps
 function _qp_series_match(tq, oq::Dict, tf, of::Dict; rtol::Float64=1e-3)
     (isempty(tq) || isempty(tf)) && return false
     tmax = min(tq[end], tf[end])

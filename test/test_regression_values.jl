@@ -1,7 +1,7 @@
 using Test
 using FerriteMaterialFitter
 using FerriteMaterialFitter: run_simulation
-using FerriteMaterials: Hooke, Hooke2D
+using FerriteSolidMechanics: Hooke, Hooke2D
 using DataFrames
 
 const E    = 100.0
@@ -103,9 +103,7 @@ end
 # FEM-ground-truth values for the 4x2x2 mesh with Hooke (E=100, nu=0.3):
 # - simple_shear + minimal_anchor = 0.762579  (bottom-plate grip, lateral faces free)
 # - simple_shear + full_clamp     = 0.771051  (legacy clamp with lateral face constraints)
-# These are deterministic for this mesh/material/BC combination. The test
-# pins them with a tight tolerance so future Fitter changes don't silently
-# shift the reaction.
+# Pinned with tight tolerance so future Fitter changes cannot silently shift the reaction
 const TOL = 1e-4
 
 @testset "Regression values for simple_shear/Disp reactions" begin

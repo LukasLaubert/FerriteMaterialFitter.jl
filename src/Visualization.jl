@@ -62,8 +62,7 @@ function export_and_plot_results(config::Dict, experiments::Vector{Dict}, best_p
                 penalty_mode=true,
             )
             
-            # Handle potential penalty/failure. Failed VTK-enabled runs may
-            # return diagnostics as the fourth item and :penalty as the fifth.
+            # Failed VTK runs may return diagnostics fourth and :penalty fifth
             is_failed = sim_run[end] === :penalty
             sim_time, sim_input, sim_output = sim_run[1], sim_run[2], sim_run[3]
             if output_options["save_vtk"] && length(sim_run) >= 4 && sim_run[4] isa Dict

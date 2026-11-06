@@ -164,7 +164,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     face_normal_axis_global = lowercase(get(exp_config, "face_normal_axis", "x"))
     load_component_global = lowercase(get(exp_config, "load_component", face_normal_axis_global))
     load_case = get(exp_config, "load_case", "normal")
-    control = get(exp_config, "control", "Disp")
+    control = lowercase(string(get(exp_config, "control", "Disp")))
 
     global_normal_idx = AXIS_TO_INDEX[face_normal_axis_global]
     global_component_idx = AXIS_TO_INDEX[load_component_global]
@@ -213,8 +213,8 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     runtime = get(exp_config, "Runtime", Dict())
     boundary_handling = parse_boundary_handling(get(runtime, "boundary_handling", "minimal_anchor"))
     
-    # 2D Grid generates local axes ("x", "y") regardless of their physical planar orientation.
-    # We must look up the correct global axis strings ("x", "y", "z") to evaluate user contraction flags.
+    # 2D Grid generates local axes ("x", "y") regardless of their physical planar orientation
+    # We must look up the correct global axis strings ("x", "y", "z") to evaluate user contraction flags
     global_axis_names_list = ["x", "y", "z"]
     function get_global_axis_str(local_ax_str::String)
         is_2d ? global_axis_names_list[kept_axes[AXIS_TO_INDEX[local_ax_str]]] : local_ax_str
@@ -250,22 +250,22 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
             # max_face is purely translating in load_component, so normal_idx is zero
             add_face_zero!(max_face, normal_idx)
             
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
 
         elseif load_case == "shear"
-            # Legacy structural/end shear: clamp the full min_face base plate.
+            # Legacy structural/end shear: clamp the full min_face base plate
             for idx in 1:spatial_dim
                 add_face_zero!(min_face, idx)
             end
             
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
 
         else
-            # Normal (Tension/Compression) legacy 1/8th symmetry style.
+            # Normal (Tension/Compression) legacy 1/8th symmetry style
             if "x" in axes_avail
                 add_face_zero!("left", 1)
             end
@@ -276,12 +276,12 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
                 add_face_zero!("back", 3)
             end
 
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         end
 
-        # Legacy lateral contraction rules.
+        # Legacy lateral contraction rules
         involved_axes = Set([face_normal_axis, load_component])
         for axis in axes_avail
             idx = AXIS_TO_INDEX[axis]
@@ -303,29 +303,25 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         end
     else
         if load_case == "simple_shear"
-            # Bottom-plate grip: fixing the tangential component on the min face lets
-            # the shear reaction enter as a distributed traction; otherwise the net
-            # tangential load would be reacted at a single corner anchor.
+            # Bottom-plate grip: fix the tangential min-face component so shear enters as distributed traction
             add_face_zero!(min_face, normal_idx)
             add_face_zero!(min_face, component_idx)
             add_face_zero!(max_face, normal_idx)
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         elseif load_case == "shear"
-            # End shear: the clamped base plate is the physical grip of this load case.
+            # End shear: the clamped base plate is the physical grip of this load case
             for idx in 1:spatial_dim
                 add_face_zero!(min_face, idx)
             end
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         else
-            # Roller support on the fixed face for every control, so Force/Stress
-            # loading reacts as a distributed normal traction and the anchors stay
-            # load-free (the homogeneous uniaxial field satisfies them exactly).
+            # Roller support on the fixed face for every control keeps anchors load-free under Force/Stress loading
             add_face_zero!(min_face, normal_idx)
-            if control == "Disp" || control == "Strain"
+            if control == "disp" || control == "strain"
                 add_face_prescribed!(max_face, component_idx)
             end
         end
@@ -351,9 +347,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     end
 
     # Consistent nodal weights for a uniform traction on the loaded face
-    # (∫ N dΓ per dof). Force/Stress control distributes the total load with
-    # these instead of an equal per-dof split, which overloads corner/edge
-    # nodes and distorts the deformed shape near the face.
+    # Uniform-traction nodal weights avoid overloading corner/edge nodes
     w_face = zeros(ndofs(dh))
     for facet in FacetIterator(dh, getfacetset(grid, max_face))
         reinit!(fv, facet)
@@ -361,7 +355,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         for qp in 1:getnquadpoints(fv)
             dΓ = getdetJdV(fv, qp)
             for i in 1:getnbasefunctions(fv)
-                # Vector-valued shape function: exactly one component is nonzero.
+                # Vector-valued shape function: exactly one component is nonzero
                 w_face[dofs[i]] += sum(shape_value(fv, qp, i)) * dΓ
             end
         end
