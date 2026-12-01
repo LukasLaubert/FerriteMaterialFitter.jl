@@ -224,7 +224,8 @@ best-so-far results. In multithreaded runs (`julia -t ...`) Ctrl+C delivery is
 unreliable at the language level and can kill the process instead; the robust
 alternative is the stop file: create a file named `STOP` inside the run's
 results directory (the path is printed at startup) and the run ends through
-the same graceful best-so-far export.
+the same graceful best-so-far export. The flag is removed automatically once
+the run has finalized.
 
 ## Project layout
 

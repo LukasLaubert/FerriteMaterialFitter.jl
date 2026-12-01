@@ -1,5 +1,4 @@
-# SimulationRunner.jl
-# Interface for running FE simulations with Ferrite.jl dynamically based on config
+# SimulationRunner.jl - run FE simulations with Ferrite.jl from config
 
 using Ferrite
 using Tensors
@@ -415,8 +414,7 @@ function run_simulation(
     mat = material_builder(mat_params)
     n_qp = getnquadpoints(cv)
 
-    # --- Assembler-backed Newton loop (FerriteSolidMechanics owns K/r/states) ---
-    # Match the setup CellValues quadrature (order + 1) so per-QP states align with post-processing
+    # Assembler Newton loop; match CellValues quadrature order + 1
     quad_order = Int(get(geom, "interpolation_order", 1)) + 1
     fem = FerriteSolidMechanics.create_assembler(mat, dh, ch; quadrature_order=quad_order)
     fem_nqp = fem._sdh_nqp[fem._sdh_cell_to_sdh[1]]

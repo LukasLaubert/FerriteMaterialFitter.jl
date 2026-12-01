@@ -1,8 +1,4 @@
-# QPSolver.jl
-# Homogeneous single-quadrature-point calibration driver
-#
-# Single-point shortcut for uniaxial load cases: constant FE field, so drive the model at one point
-# Opt-in via `solver = qp`; kept only where QP matches one FE run at the start parameters, else silent FE fallback
+# QPSolver.jl - homogeneous single-QP driver; opt-in via `solver = qp`, else FE fallback
 
 using Tensors
 using LinearAlgebra
@@ -56,8 +52,7 @@ _qp_recoverable(err) =
     err isa FerriteSolidMechanics.LocalAssemblyFailure || err isa DomainError ||
     err isa LinearAlgebra.SingularException || err isa AssertionError
 
-# Store the trial result of material_response per its documented forms (see the
-# Passed state -> keep; replacement state -> use; snapshot -> set_trial!
+# Store material_response trial result: keep, replace, or set_trial!
 function _qp_store_trial(working, new)
     new === working && return working
     if new isa FerriteSolidMechanics.AbstractMaterialState
@@ -67,8 +62,7 @@ function _qp_store_trial(working, new)
     return working
 end
 
-# Diagonal small strains or finite stretches in `d`
-# Returns (ok, tangent, working, σ_cauchy, σ_nominal)
+# Diagonal small strain/finite stretch; return (ok, tangent, working, σ_cauchy, σ_nominal)
 function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector{Float64}, cache)
     cp = FerriteSolidMechanics.copy_state!(working, committed)
     cp isa FerriteSolidMechanics.AbstractMaterialState && (working = cp)
@@ -96,8 +90,7 @@ function _qp_eval_diag(mat, committed, working, dt, smallstrain::Bool, d::Vector
     end
 end
 
-# One committed-to-trial uniaxial step; unknowns are the free-lateral axes plus the axial axis under force control
-# Warm-start Newton from the previous step like the FE global Newton does
+# One uniaxial step; warm-start Newton from previous step like FE
 function _qp_solve_step(mat, committed, working, dt, smallstrain::Bool, force_control::Bool,
     a::Int, laterals::Vector{Int}, lateral_free, driven_strain::Float64, Paa_target::Float64,
     newton_max_iters::Int, newton_tol::Float64, cache; d_guess::Union{Nothing,Vector{Float64}}=nothing)

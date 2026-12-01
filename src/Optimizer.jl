@@ -1,5 +1,4 @@
-# Optimizer.jl
-# Core optimization director using Optim/BlackBoxOptim
+# Optimizer.jl - core optimization director using Optim/BlackBoxOptim
 
 mutable struct OptimizationState
     iter::Int
@@ -38,8 +37,7 @@ function finalize_run_results_dir(run_dir::String, run_kind::String, start_stamp
     end_stamp = Dates.format(now(), dateformat"yyyymmddTHHMMSS")
     final_dir = joinpath(dirname(run_dir), "results_$(run_kind)_$(start_stamp)_$(end_stamp)")
     
-    # On Windows, file handles can sometimes linger for a few ms after closing
-    # We retry a few times and force GC to be sure
+    # Windows may briefly retain file handles; retry with forced GC
     success = false
     max_retries = 5
     for attempt in 1:max_retries
@@ -491,8 +489,7 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
     apply_formulas!(params, config)
 
 
-    # 3. Simulate and compute error for each experiment
-    # Single load case: no nested threading, backends already parallelize candidates
+    # 3. Simulate each experiment; no nested threading, backends parallelize candidates
     penalty_value = get(get(config, "Runtime", Dict()), "penalty_value", 1e9)
     errors = zeros(length(experiments))
     # Thread-safe buffer for results
@@ -501,8 +498,7 @@ function objective_function(x::Vector{Float64}, names::Vector{String}, config::D
 
     evaluate_experiment! = function (i)
         exp_config = experiments[i]
-        # Deterministic penalty nudge (+1..1e3 by eval id): breaks flat plateaus for
-        # Nelder-Mead without RNG so repeated runs give identical histories
+        # Deterministic penalty nudge breaks flat Nelder-Mead plateaus without RNG
         err = penalty_value + min(1e3, 1.0 + 1e-3 * iter_val)
 
         try
@@ -711,8 +707,7 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     preview_plot_every = Int(get(get(config, "Output", Dict()), "preview_plot_every", 0))
     last_snapshot_error = Ref(Inf)
 
-    # STOP file in the output dir ends optimization via best-so-far finalization (Ctrl+C-safe)
-    # (legacy alias of the Nina/Carola stop-file protocol)
+    # STOP file ends optimization via best-so-far finalization (Ctrl+C-safe)
     stop_file = joinpath(out_dir, "STOP")
     println("To stop the run gracefully at any time, create the file: $stop_file")
 
@@ -912,6 +907,17 @@ function run_optimization(config_path::String, material_builder::Union{Function,
     final_out_dir, end_stamp = finalize_run_results_dir(out_dir, "optim", start_stamp)
     state.progress_log_path = joinpath(final_out_dir, "Progress.log")
     append_progress_log(state, "Optimization run finalized final_out_dir=$final_out_dir end_stamp=$end_stamp")
+
+    # Remove the consumed STOP flag after finalization
+    final_stop_file = joinpath(final_out_dir, "STOP")
+    if isfile(final_stop_file)
+        try
+            rm(final_stop_file; force=true)
+            append_progress_log(state, "Removed consumed STOP file: $final_stop_file")
+        catch e
+            @warn "Could not remove consumed STOP file: $final_stop_file" exception=(e, catch_backtrace())
+        end
+    end
 
     return best_error, best_params
 end

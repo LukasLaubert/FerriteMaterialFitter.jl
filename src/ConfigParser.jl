@@ -642,8 +642,7 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
     known_params = MATERIAL_MODEL_REGISTRY[registry_key]["known_parameters"]
     next_id = 1
 
-    # Two-pass parsing: first collect all formulas, then determine unnecessary params
-    # Pass 1: collect all row data and formulas
+    # Pass 1: collect all row data and formulas before determining unnecessary params
     all_rows = Vector{Dict{String,Any}}()
     all_formulas = Dict{String,String}()
 

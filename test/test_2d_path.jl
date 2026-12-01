@@ -120,8 +120,7 @@ end
         @printf("    2D plane-stress tension, t=1.0  ->  F = %.6f  (expected ~1.0)\n", f)
         @test isfinite(f)
         @test f > 0.0
-        # Plane stress with eps_yy free, eps_zz free, applied eps_xx = 0.01, E = 100:
-        # sigma_xx = E * eps_xx = 1.0; F = sigma_xx * A_yz = 1.0 * 1.0 = 1.0
+        # Plane stress: sigma_xx = E*eps_xx = 1.0, F = sigma_xx*A_yz = 1.0
         @test f ≈ F_TARGET rtol = 1e-2
     end
 

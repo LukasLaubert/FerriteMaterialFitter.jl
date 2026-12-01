@@ -128,7 +128,7 @@ function peak_for(load_case::String, control::String)
 end
 
 # Tolerances:
-# - TOL_TIGHT for analytical cases (Force/Stress, normal/Disp/Strain): exact 1.0.
+# - TOL_TIGHT for analytical cases (Force/Stress, normal/Disp/Strain): exact 1.0
 # - For shear Disp/Strain, the Fitter's reaction depends on the BCs and mesh,
 #   not on a clean analytical value. We accept any positive, finite value bounded by SHEAR_UPPER_BOUND * F_TARGET
 const TOL_TIGHT         = 1e-6

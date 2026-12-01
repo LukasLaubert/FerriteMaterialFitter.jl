@@ -213,8 +213,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     runtime = get(exp_config, "Runtime", Dict())
     boundary_handling = parse_boundary_handling(get(runtime, "boundary_handling", "minimal_anchor"))
     
-    # 2D Grid generates local axes ("x", "y") regardless of their physical planar orientation
-    # We must look up the correct global axis strings ("x", "y", "z") to evaluate user contraction flags
+    # Map 2D local axes to global x/y/z names for contraction flags
     global_axis_names_list = ["x", "y", "z"]
     function get_global_axis_str(local_ax_str::String)
         is_2d ? global_axis_names_list[kept_axes[AXIS_TO_INDEX[local_ax_str]]] : local_ax_str
@@ -346,8 +345,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         face_dofs[axis] = copy(tmp.prescribed_dofs)
     end
 
-    # Consistent nodal weights for a uniform traction on the loaded face
-    # Uniform-traction nodal weights avoid overloading corner/edge nodes
+    # Consistent nodal weights for uniform traction avoid corner/edge overload
     w_face = zeros(ndofs(dh))
     for facet in FacetIterator(dh, getfacetset(grid, max_face))
         reinit!(fv, facet)

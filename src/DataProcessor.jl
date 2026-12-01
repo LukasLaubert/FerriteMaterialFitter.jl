@@ -126,8 +126,7 @@ function detect_header_rows(data)
     error("Could not detect header row in experiment sheet.")
 end
 
-# Returns the canonical key that was applied (or nothing if the row was not a setting)
-# `seen_keys` is mutated to track which keys have been set so far for duplicate detection
+# Return applied canonical key or nothing; `seen_keys` tracks duplicates
 function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
     seen_keys::Union{Set{String},Nothing}=nothing,
     dup_warnings::Union{Vector{String},Nothing}=nothing,
@@ -139,8 +138,7 @@ function parse_sheet_settings!(exp_conf::Dict{String,Any}, data, row::Int,
     canonical = lookup_alias(string(key_cell), CONFIG_KEY_ALIASES)
     isnothing(canonical) && return nothing
 
-    # Tab-overwritable enforcement: when the config sheet declares an allow-list
-    # (4th column), per-sheet overrides of non-listed keys are skipped loudly
+    # Enforce config allow-list; skip non-Tab-overwritable per-sheet overrides loudly
     ow = get(exp_conf, "_overwritable", nothing)
     if ow isa Set && !isempty(ow) && !(canonical in ow)
         msg = "WARNING sheet=`$sheetname` row=$row: setting `$(string(key_cell))` (`$canonical`) is not Tab-overwritable and will be IGNORED for this experiment."
