@@ -42,4 +42,9 @@ using Printf
     @testset "Formulas" begin
         include("test_formulas.jl")
     end
+
+    @printf("\n=== Physics, I/O, and parsing ===\n")
+    @testset "Physics, I/O, and parsing" begin
+        include("test_physics_and_io.jl")
+    end
 end

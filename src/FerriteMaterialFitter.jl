@@ -8,13 +8,11 @@ using DataFrames
 using TOML
 using Tensors
 using LinearAlgebra
-using JLD2
 using Printf
 using XLSX
 using Dates
 using Interpolations
 using Random
-using SparseArrays
 
 using FerriteSolidMechanics
 # Re-exporting materials and states for projects
@@ -42,12 +40,15 @@ include("Optimizer.jl")
 include("Visualization.jl")
 
 export run_optimization, load_config, default_build_fe_setup,
-    load_experiments_for_config, interpolate_series, compute_experiment_error
+    load_experiments_for_config, OptimizationState, interpolate_series, compute_experiment_error
+
+const _AUTO_GKS_WSTYPE = Ref(false)
 
 function __init__()
-    # Headless GR hangs without a window station: force offscreen PNG unless user-chosen or interactive
-    if !haskey(ENV, "GKSwstype") && !isinteractive() && !(stdout isa Base.TTY)
-        ENV["GKSwstype"] = "100"
+    # Default GR to headless mode ("nul") so savefig never opens a GKS QtTerm window unless live preview (`preview_plot_every > 0`) is enabled
+    if !haskey(ENV, "GKSwstype")
+        ENV["GKSwstype"] = "nul"
+        _AUTO_GKS_WSTYPE[] = true
     end
 end
 

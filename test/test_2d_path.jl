@@ -117,7 +117,7 @@ end
 @testset "2D code path" begin
     @testset "plane stress (z free) thickness=1.0" begin
         f = run_2d_tension(; thickness = 1.0, plane_stress = true)
-        @printf("    2D plane-stress tension, t=1.0  ->  F = %.6f  (expected ~1.0)\n", f)
+        @printf("    2D plane stress tension, t=1.0  ->  F = %.6f  (expected ~1.0)\n", f)
         @test isfinite(f)
         @test f > 0.0
         # Plane stress: sigma_xx = E*eps_xx = 1.0, F = sigma_xx*A_yz = 1.0
@@ -127,7 +127,7 @@ end
     @testset "thickness scales the total force" begin
         f1 = run_2d_tension(; thickness = 1.0, plane_stress = true)
         f2 = run_2d_tension(; thickness = 2.0, plane_stress = true)
-        @printf("    2D plane-stress t=1.0 F=%.6f  vs  t=2.0 F=%.6f  (ratio %.4f)\n",
+        @printf("    2D plane stress t=1.0 F=%.6f  vs  t=2.0 F=%.6f  (ratio %.4f)\n",
                 f1, f2, f2 / f1)
         @test isfinite(f1)
         @test isfinite(f2)
@@ -137,7 +137,7 @@ end
     @testset "plane strain (z constrained) is stiffer than plane stress" begin
         f_stress = run_2d_tension(; thickness = 1.0, plane_stress = true)
         f_strain = run_2d_tension(; thickness = 1.0, plane_stress = false)
-        @printf("    2D plane-stress F=%.6f  vs  plane-strain F=%.6f\n", f_stress, f_strain)
+        @printf("    2D plane stress F=%.6f  vs  plane strain F=%.6f\n", f_stress, f_strain)
         @test isfinite(f_stress)
         @test isfinite(f_strain)
         # Plane strain effective Young's modulus = E / (1 - nu^2) ≈ 1.099 * E

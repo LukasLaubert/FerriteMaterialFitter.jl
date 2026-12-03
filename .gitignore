@@ -8,6 +8,10 @@
 .vscode/*
 scratch/*
 projects/*
+!projects/PolystyreneMD_VEVPZhao2021_example/
+projects/PolystyreneMD_VEVPZhao2021_example/*
+!projects/PolystyreneMD_VEVPZhao2021_example/params+data_PS_VEVPZhao2021.xlsx
+!projects/PolystyreneMD_VEVPZhao2021_example/run_PS_VEVPZhao2021.jl
 
 **/Manifest.toml
 

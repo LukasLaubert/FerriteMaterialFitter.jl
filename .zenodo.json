@@ -1,0 +1,40 @@
+{
+  "upload_type": "software",
+  "title": "FerriteMaterialFitter.jl",
+  "description": "Parameter identification for FerriteSolidMechanics.jl constitutive models from time series reference data using the Finite Element Method via Ferrite.jl or an optional single quadrature point solver for homogeneous normal and simple shear tests. Optim.jl or BlackBoxOptim.jl algorithms run the calibration. All user input is provided in a single Excel workbook containing the settings, material parameters, and reference data; simulation setup, optimization, and output export are handled automatically.<br>Source code: <a href=\"https://github.com/LukasLaubert/FerriteMaterialFitter.jl\">https://github.com/LukasLaubert/FerriteMaterialFitter.jl</a>",
+  "license": "MIT",
+  "access_right": "open",
+  "creators": [
+    {
+      "name": "Laubert, Lukas",
+      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+      "orcid": "0009-0009-4524-2621"
+    }
+  ],
+  "contributors": [
+    {
+      "name": "Pfaller, Sebastian",
+      "type": "Supervisor",
+      "affiliation": "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+      "orcid": "0000-0001-8577-5048"
+    }
+  ],
+  "keywords": [
+    "Julia",
+    "finite element method",
+    "parameter identification",
+    "material calibration",
+    "constitutive modeling",
+    "Ferrite.jl",
+    "FerriteSolidMechanics.jl",
+    "continuum mechanics",
+    "optimization"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.5281/zenodo.21856244",
+      "relation": "requires",
+      "resource_type": "software"
+    }
+  ]
+}

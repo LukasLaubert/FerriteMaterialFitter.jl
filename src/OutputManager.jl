@@ -13,7 +13,7 @@ function get_output_options(config::Dict)
     )
 end
 
-# Write per-component cell-averaged scalar fields for stress and strain, and invariants
+# Write cell-averaged scalar fields for stress components, strain components, and invariants
 function write_cell_component_fields!(vtk, stress_field, strain_field, n_qp, n_cells, setup_meta::Dict)
     is_2d = get(setup_meta, "is_2d", false)
     kept_axes = get(setup_meta, "kept_axes", [1, 2, 3])
@@ -82,8 +82,9 @@ function _write_vtk_fields!(vtk, dh, u, force_vector, stress_field, strain_field
     # Standard solution vector
     Ferrite.write_solution(vtk, dh, u)
 
-    # Raw nodal force vector
-    nodal_force = Ferrite.evaluate_at_grid_nodes(dh, force_vector, :u)
+    # Signed nodal reaction force vector (positive tension convention, matching Force targets)
+    signed_force = -force_vector
+    nodal_force = Ferrite.evaluate_at_grid_nodes(dh, signed_force, :u)
     Ferrite.write_node_data(vtk, nodal_force, "nodal_force")
 
     # Displacement and force components mapped to physical axes (X, Y, Z)
@@ -112,44 +113,49 @@ function _write_vtk_fields!(vtk, dh, u, force_vector, stress_field, strain_field
     write_cell_component_fields!(vtk, stress_field, strain_field, n_qp, n_cells, setup_meta)
 end
 
-function _promote_stress_to_3d(sigma::SymmetricTensor{2,2,T}, mat, state, is_plane_strain::Bool) where T
+function _promote_stress_to_3d(sigma::AbstractTensor{2,2,T}, mat, state, is_plane_strain::Bool, s_out=nothing) where T
     z = zero(T) # Essential for matching the tuple type T
-    if !is_plane_strain # Plane Stress -> sigma_zz = 0
-        return SymmetricTensor{2,3,T}((sigma[1, 1], sigma[2, 1], z, sigma[2, 2], z, z))
-    else # Plane Strain -> sigma_zz is non-zero
-        sigma_zz = z
-        # Attempt to find it in the current state if available (fallback)
-        if hasproperty(state, :sigma_out)
-            sigma_zz = T(state.sigma_out)
-        elseif hasproperty(state, :sigma_zz)
-            sigma_zz = T(state.sigma_zz)
-        else
-            nu = something(material_poisson_or_nothing(mat, true), NaN)
-            require_poisson(nu, mat)
-            sigma_zz = T(nu) * (sigma[1, 1] + sigma[2, 2])
-        end
+    sigma_zz = if !isnothing(s_out)
+        T(s_out)
+    elseif !is_plane_strain # Plane Stress -> sigma_zz = 0
+        z
+    elseif hasproperty(state, :sigma_out)
+        T(state.sigma_out)
+    elseif hasproperty(state, :sigma_zz)
+        T(state.sigma_zz)
+    else
+        nu = something(material_poisson_or_nothing(mat, true), NaN)
+        require_poisson(nu, mat)
+        T(nu) * (sigma[1, 1] + sigma[2, 2])
+    end
+
+    if sigma isa SymmetricTensor{2,2}
         return SymmetricTensor{2,3,T}((sigma[1, 1], sigma[2, 1], z, sigma[2, 2], z, sigma_zz))
     end
+    return Tensor{2,3,T}((
+        sigma[1, 1], sigma[2, 1], z,
+        sigma[1, 2], sigma[2, 2], z,
+        z, z, sigma_zz,
+    ))
 end
-_promote_stress_to_3d(sigma::SymmetricTensor{2,3}, args...) = sigma
+_promote_stress_to_3d(sigma::AbstractTensor{2,3}, args...) = sigma
 
-function _promote_strain_to_3d(eps::SymmetricTensor{2,2,T}, mat, state, is_plane_strain::Bool) where T
+function _promote_strain_to_3d(eps::SymmetricTensor{2,2,T}, mat, state, is_plane_strain::Bool, e_out=nothing) where T
     z = zero(T) # Essential for matching the tuple type T
-    if is_plane_strain # Plane Strain -> eps_zz = 0
-        return SymmetricTensor{2,3,T}((eps[1, 1], eps[2, 1], z, eps[2, 2], z, z))
-    else # Plane Stress -> eps_zz is non-zero (Poisson Effect)
-        eps_zz = z
-        if hasproperty(state, :eps_out)
-            eps_zz = T(state.eps_out)
-        elseif hasproperty(state, :eps_zz)
-            eps_zz = T(state.eps_zz)
-        else
-            nu = something(material_poisson_or_nothing(mat, false), NaN)
-            require_poisson(nu, mat)
-            eps_zz = -T(nu) / (1 - T(nu)) * (eps[1, 1] + eps[2, 2])
-        end
-        return SymmetricTensor{2,3,T}((eps[1, 1], eps[2, 1], z, eps[2, 2], z, eps_zz))
+    eps_zz = if !isnothing(e_out)
+        T(e_out)
+    elseif is_plane_strain # Plane Strain -> eps_zz = 0
+        z
+    elseif hasproperty(state, :eps_out)
+        T(state.eps_out)
+    elseif hasproperty(state, :eps_zz)
+        T(state.eps_zz)
+    else
+        nu = something(material_poisson_or_nothing(mat, false), NaN)
+        require_poisson(nu, mat)
+        -T(nu) / (1 - T(nu)) * (eps[1, 1] + eps[2, 2])
     end
+    return SymmetricTensor{2,3,T}((eps[1, 1], eps[2, 1], z, eps[2, 2], z, eps_zz))
 end
 _promote_strain_to_3d(eps::SymmetricTensor{2,3}, args...) = eps
 
@@ -162,6 +168,7 @@ function compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u::AbstractVect
     is_2d = get(setup_meta, "is_2d", false)
     # is_plane_stress comes from the allow_lateral_contraction flags upstream
     is_plane_strain = is_2d && !get(setup_meta, "is_plane_stress", true)
+    nu_val = is_2d ? something(material_poisson_or_nothing(mat, is_plane_strain), NaN) : NaN
 
     for cell_id in 1:n_cells
         coords = getcoordinates(grid, cell_id)
@@ -172,12 +179,12 @@ function compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u::AbstractVect
 
         for qp in 1:n_qp
             qp_state = cell_states[qp]
-            sigma_raw = FerriteSolidMechanics.compute_qp_stress(mat, cv, qp, u_local, qp_state; dt=dt)
             strain_raw = function_symmetric_gradient(cv, qp, u_local)
+            sigma_raw, s_out, e_out = _qp_stress_and_out(mat, cv, qp, u_local, qp_state, strain_raw, is_2d, is_plane_strain, nu_val)
 
-            # Promote to 3D early while we have the material state
-            sigma = is_2d ? _promote_stress_to_3d(sigma_raw, mat, qp_state, is_plane_strain) : sigma_raw
-            strain = is_2d ? _promote_strain_to_3d(strain_raw, mat, qp_state, is_plane_strain) : strain_raw
+            # Promote to 3D using exact nonlinear out-of-plane state values
+            sigma = is_2d ? _promote_stress_to_3d(sigma_raw, mat, qp_state, is_plane_strain, s_out) : sigma_raw
+            strain = is_2d ? _promote_strain_to_3d(strain_raw, mat, qp_state, is_plane_strain, e_out) : strain_raw
 
             if stress_field === nothing
                 stress_field = Array{typeof(sigma)}(undef, n_qp, n_cells)
@@ -211,9 +218,9 @@ function write_vtk_snapshot(vtk_path::String, diagnostics::Dict)
 end
 
 function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::Dict; vtk_mode::String="final", partial::Bool=false)
-    # Single-point (QP) results carry no FE mesh — nothing to export
+    # Single point (QP) results carry no FE mesh; nothing to export
     if !haskey(diagnostics, "grid")
-        @info "Skipping VTK export for `$exp_name`: the single-point (QP) solver has no FE mesh."
+        @info "Skipping VTU export for `$exp_name`: the single-point (QP) solver has no FE mesh."
         return
     end
     mode = lowercase(vtk_mode)
@@ -225,9 +232,9 @@ function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::D
         return
     end
 
-    # Full-history PVD+VTU export: per-step files in a subdirectory
-    vtk_subdir = joinpath(out_dir, "vtk_$exp_name$suffix")
-    mkpath(vtk_subdir)
+    # Full-history PVD+VTU export: step files in a subdirectory
+    vtu_subdir = joinpath(out_dir, "vtu_$exp_name$suffix")
+    mkpath(vtu_subdir)
 
     try
         # Note: the .pvd file is placed in the main out_dir, while .vtu files go to the subdir
@@ -245,7 +252,7 @@ function export_simulation_vtk(out_dir::String, exp_name::String, diagnostics::D
             stress_field, strain_field = compute_qp_tensor_fields(grid, dh, cv, mat, states_old, u, dt_last, meta)
             n_qp = getnquadpoints(cv)
             n_cells = getncells(grid)
-            step_path = joinpath(vtk_subdir, "step_$(lpad(idx - 1, 4, '0'))")
+            step_path = joinpath(vtu_subdir, "step_$(lpad(idx - 1, 4, '0'))")
             vtk = Ferrite.VTKGridFile(step_path, dh)
             try
                 _write_vtk_fields!(vtk, dh, u, force_vector, stress_field, strain_field, n_qp, n_cells, meta)

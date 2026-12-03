@@ -1,277 +1,182 @@
-# Workbook schema and load-case conventions
+# Reference data, settings, parameters, and load cases
 
-This document describes how `FerriteMaterialFitter` reads a `.xlsx` workbook
-end-to-end. It is the authoritative reference for the column conventions and
-keywords the Fitter auto-recognizes. The canonical worked example is
-`projects/LinearElasticTest/LinearElasticData.xlsx`; every convention below
-is exercised there.
+A `.xlsx` workbook holds all global settings, material parameters, and time series reference data for a run.
+`projects/PolystyreneMD_VEVPZhao2021_example/params+data_PS_VEVPZhao2021.xlsx` is a complete example fitting `VEVP_Zhao2021_AD` to polystyrene molecular dynamics tension and shear data across three strain rates.
 
----
+## Workbook sheets
 
-## Workbook layout
+| Sheet kind | How it is identified | Example |
+|---|---|---|
+| Global config | Sheet named `config` (case-insensitive) | `config` |
+| Material | Sheet name matches a supported `FerriteSolidMechanics` model name | `Hooke`, `Ogden`, `VEVP_Zhao2021_AD` |
+| Experiment | Any other non-empty sheet | `ten_001`, `shr_001` |
 
-A workbook has three kinds of sheets, distinguished by content (not by name):
+Sheets whose names start with `_` are ignored, so you can keep notes or inactive tabs in the same file.
 
-| Sheet kind | How it is identified | Example sheet name |
-|------------|----------------------|--------------------|
-| Global config | sheet named `config` (case-insensitive) | `config` |
-| Material     | sheet name matches a key or `display_name` in `MATERIAL_MODEL_REGISTRY` | `Hooke`, `VEPD_Detrez_AD` |
-| Experiment   | any other non-empty sheet that is not prefixed with `_` | `TensionForce`, `ShearSimpleXZ_xFree` |
+## Config sheet
 
-Sheets whose names start with `_` are silently ignored. This is the
-recommended way to keep notes, scratch data, or alternative experiment
-definitions in the workbook without confusing the Fitter.
+The `config` sheet uses two required columns (`Setting | Value`) plus optional documentation columns (`Description | Options`).
+Any simulation, geometry, or per-experiment output setting can also be overridden locally on an experiment sheet; global run-wide settings cannot (see [Experiment overrides](#experiment-overrides)).
 
----
+| Setting | Default | Purpose |
+|---|---|---|
+| `method` | `ParticleSwarm` | Optimization algorithm (`ParticleSwarm`, `NelderMead`, `BlackBoxOptim`, `Fminbox`) |
+| `max_iterations` | `20` | Optimization budget (see note below) |
+| `pop_size` | `16` | Swarm or population size (`ParticleSwarm` and `BlackBoxOptim`) |
+| `seed` | `0` | Random seed for stochastic optimizers (`0` leaves sampling unseeded) |
+| `save_plots` | `true` | Write `.png` comparison plots against time (for the final best result, and on intermediate snapshots when `save_best_every > 0`) |
+| `save_input_plots` | `true` | Write `.png` response plots against input (for the final best result, and on intermediate snapshots when `save_best_every > 0`) |
+| `save_csv` | `true` | Write per-experiment `.csv` result tables (for the final best result, and on intermediate snapshots when `save_best_every > 0`) |
+| `include_targets_in_csv` | `true` | Include reference target columns in CSV output |
+| `include_inputs_in_csv` | `true` | Include input driver column in CSV output |
+| `include_mismatch_in_csv` | `true` | Include mismatch columns (simulation minus reference) in CSV output |
+| `save_vtk` | `true` | Write ParaView `.vtu`/`.pvd` field files (for the final best result only; never on intermediate snapshots; QP runs perform one final FE pass) |
+| `vtk_mode` | `final` | `final` saves the last time step of the best parameter run as a single `.vtu`; `full` saves all time steps of the best parameter run as `.vtu` files in `vtu_<sheet>/` plus a `.pvd` time series collection |
+| `save_best_every` | `0` | Evaluation interval for saving intermediate snapshots (`intermediate_best.toml` plus enabled PNG/CSV files, skipping VTU/PVD) whenever a new lowest error is found (`0` disables snapshots) |
+| `preview_plot_every` | `0` | Evaluation interval for displaying a live interactive plot window (`0` disables preview plots) |
+| `error_factor` | `1.0` | Multiplier applied to each experiment's total error (see [Weighting and excluding data points](#weighting-and-excluding-data-points-via-factor-and-slope-factor)) |
+| `slope_error_factor` | `0.0` | Weight on the normalized slope error when `Slope factor` columns are present (`0` disables; see [Weighting and excluding data points](#weighting-and-excluding-data-points-via-factor-and-slope-factor)) |
+| `penalty_value` | `1e9` | Fallback error assigned when a simulation fails or exceeds `max_sim_steps` |
+| `poisson_eps` | `1e-12` | Minimum axial strain magnitude for evaluating Poisson ratios (smaller strains yield `NaN`; see [Experiment sheets](#experiment-sheets)) |
+| `solver` | `fe` | Simulation solver (`fe`, `qp`, or `qp_checked`; see [Solver mode](#solver-mode)) |
+| `num_simsteps` | `12` | Target number of uniform time steps across the time span (sets default step size; see [Time stepping and interpolation](#time-stepping-and-interpolation)) |
+| `start_timestep` | `nothing` | Initial time step size (`nothing` uses `total_time / num_simsteps`) |
+| `max_timestep` | `nothing` | Maximum allowed time step size (`nothing` uses `total_time / num_simsteps`) |
+| `min_timestep` | `1e-6` | Minimum allowed time step size before declaring failure |
+| `max_halvings` | `12` | Maximum consecutive step halvings before declaring a time step failed |
+| `max_sim_steps` | `max(1000, 25*num_simsteps, 5*n_enforced)` | Maximum total number of time steps performed before aborting with `penalty_value` |
+| `timestep_increase_factor` | `1.1` | Time step growth multiplier applied after converged time steps |
+| `adaptive_timestep` | `true` | Enable automatic step halving on failure and (re)growth on convergence |
+| `newton_max_iters` | `25` | Maximum Newton-Raphson iterations allowed per time step |
+| `newton_tol` | `1e-6` | Relative Newton-Raphson residual convergence tolerance |
+| `dimensions` | `1 x 1 x 1` | Specimen box size along X, Y, Z (`0` on an axis activates 2D mode on the remaining two axes; see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
+| `num_elements` | `1 x 1 x 1` | Mesh subdivisions along X, Y, Z (`0` drops an axis to 2D while keeping `dimensions` thickness; see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
+| `element_type` | `hypercube` | Mesh element shape (`hypercube`: quadrilateral in 2D / hexahedral in 3D; `simplex`: triangular in 2D / tetrahedral in 3D) |
+| `interpolation_order` | `1` | Finite element polynomial interpolation order (`1` = linear, `2` = quadratic) |
+| `boundary_handling` | `minimal_anchor` | Support face constraint mode (`minimal_anchor` or `full_clamp`; see [Boundary handling](#boundary-handling)) |
+| `allow_lateral_contraction` | `true` | Global default setting `_x`, `_y`, and `_z` lateral contraction flags (see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
+| `allow_lateral_contraction_x/_y/_z` | `true` | Per-axis lateral contraction flags (override the global flag; see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
+| `plane_stress` | `true` | Use 2D plane stress when `true` (blank falls back to `plane_strain` or dropped axis contraction flag; see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
+| `plane_strain` | `false` | Use 2D plane strain when `true` (used only when `plane_stress` is blank; see [2D mode and lateral contraction](#2d-mode-and-lateral-contraction)) |
 
-## `config` sheet
+In `max_iterations`, `ParticleSwarm` counts generations, `BlackBoxOptim` counts evaluations, and `NelderMead`/`Fminbox` count inner iterations (`Fminbox` outer iterations are capped at `min(10, max(1, max_iterations))`).
 
-Four columns: `Setting | Value | Description | Tab-overwritable`.
+### Boundary handling
 
-| Column | Purpose |
-|--------|---------|
-| `Setting`  | Canonical key, e.g. `method`, `max_iterations`, `dimensions` |
-| `Value`    | The value the Fitter should use; the type is parsed from the cell |
-| `Description` | Free-form text, ignored by the Fitter but rendered back to the user |
-| `Tab-overwritable` | `true`/`false`: whether an experiment sheet may override this setting locally |
+Values for the `boundary_handling` setting:
 
-Recognized canonical keys (with their accepted aliases) live in
-`src/ConfigParser.jl:CONFIG_KEY_ALIASES`. The most common ones:
+- `minimal_anchor` (default) constrains the support face along the loading direction and adds minimal corner anchors to prevent rigid body motion, respecting the `allow_lateral_contraction_*` flags (note: this yields a homogeneous stress and strain state for uniaxial and simple shear tests).
+- `full_clamp` fixes all displacement components on the support face and translates the loaded face rigidly, suppressing lateral contraction at both ends (note: mainly relevant for multi-element meshes modeling specimens bonded or clamped to stiff platens, not for homogeneous material point data).
 
-| Canonical key | Aliases | Default |
-|---------------|---------|---------|
-| `method` | `optimization_method`, `optimizer`, `optimization method` | `ParticleSwarm` |
-| `max_iterations` | `max_iter`, `iterations`, `max iterations` | `20` (PSO/BlackBoxOptim: generations; NelderMead/Fminbox: Optim iterations) |
-| `pop_size` | `population_size`, `swarm_size`, `particles`, `population` | `16` |
-| `num_simsteps` | `num_steps`, `simulation_steps`, `number of simulation steps` | `12` |
-| `start_timestep` | `initial_timestep`, `initial_dt` | `nothing` |
-| `max_timestep` | `maximum_timestep`, `max_dt` | `nothing` |
-| `min_timestep` | `minimum_timestep`, `min_dt` | `1e-6` |
-| `max_halvings` | `max_substep_halvings`, `max dt halvings` | `12` |
-| `max_sim_steps` | `max_simsteps`, `step_budget`, `max steps` | `max(1000, 25 * num_simsteps)` |
-| `timestep_increase_factor` | `dt_increase_factor`, `timestep growth factor` | `1.1` |
-| `solver` | `solver_mode`, `simulation_mode`, `driver` | `fe` |
-| `newton_max_iters` | `newton_iterations` | `25` |
-| `newton_tol` | `newton_tolerance` | `1e-6` |
-| `error_factor` | `value_error_factor`, `global_error_factor` | `1.0` |
-| `slope_error_factor` | `lambda`, `global_slope_error_factor` | `0.0` |
-| `penalty_value` | `penalty`, `penalty_error` | `1e9` (failed sims; deterministic +1..1e3 nudge by eval id, no RNG) |
-| `seed` | `random_seed`, `rng_seed` | `0` (`0` = nondeterministic; nonzero seeds the global RNG for PSO/BlackBoxOptim sampling) |
-| `force_sign` | `force sign`, `reaction_sign` | `-1.0` (flip to `+1.0` if your reference uses the internal `-R_int` sign) |
-| `poisson_eps` | `poisson epsilon`, `poisson_tol` | `1e-12` (axial strains below this give NaN Poisson, i.e. auto-masked; mask early steps with factor 0) |
-| `dimensions` | `size`, `specimen_dimensions` | `[1.0, 1.0, 1.0]` |
-| `num_elements` | `nels`, `elements`, `mesh_elements` | `[1, 1, 1]` |
-| `interpolation_order` | `element_order`, `order` | `1` |
-| `element_type` | `cell_type`, `element_family`, `mesh_type` | `hypercube` |
-| `boundary_handling` | `bc_mode`, `boundary mode`, `boundary_mode` | `minimal_anchor` |
-| `allow_lateral_contraction` | `lateral_contraction`, `free_lateral` | `true` (sets all three axes) |
-| `allow_lateral_contraction_x/_y/_z` | `lateral_contraction_x/y/z`, `free_lateral_x/y/z` | `true` |
-| `plane_stress` | `plane stress` | `true` (sets both `is_plane_stress` and `is_plane_strain`) |
-| `plane_strain` | `plane strain` | `false` |
-| `save_plots` | `plots` | `true` |
-| `save_csv` | `csv` | `true` |
-| `save_vtk` | `vtk` | `true` |
-| `vtk_mode` | `vtk mode` | `final` (use `full` for every-step PVD history) |
+### Solver mode
 
-`method` must be one of `ParticleSwarm`, `NelderMead`, `BlackBoxOptim`,
-`Fminbox`. Unknown methods raise a hard error.
+Values for the `solver` setting:
 
-### `boundary_handling` keyword
+- `fe` (default) runs the full Finite Element model for each objective evaluation.
+- `qp` runs a single quadrature point solver without a mesh for homogeneous 3D `normal` and `simple_shear` load cases (unsupported cases fall back to FE with a warning) (note that for `simple_shear` on a multi-element mesh, FE has traction-free side faces, so its result differs from homogeneous QP).
+- `qp_checked` validates `qp` against a full `fe` reference run before optimization starts (at the `Initial value` parameters) by comparing interpolated target curves at 25%, 50%, 75%, and 100% of the simulation time within `rtol = 1e-3`.
+Any experiment that disagrees or fails falls back to `fe` for the rest of the run.
+After optimization finishes, `qp_checked` runs the same `qp`-vs-`fe` comparison once more at the best-fit parameters and warns if the two diverge.
 
-The keyword controls how the support face of the loaded specimen is
-constrained. Two values are recognized; the parser also accepts many aliases
-(see `parse_boundary_handling` in `src/ConfigParser.jl`):
+When `save_vtk` is `true` for a QP experiment, one FE pass is automatically performed at the final best parameters (at the end of an optimization, on Ctrl+C, or in single-evaluation modes) so VTU files are still written.
 
-| Value | Aliases | What it does |
-|-------|---------|--------------|
-| `minimal_anchor` | `minimal`, `anchor`, `anchors`, `pointwise`, `point`, `points`, `nodal`, `node`, `nodes` | **Load-path grip plus determinate anchors**: the support face carries only the physical grip of the load case — a normal-direction roller for `normal` (all controls, including Force/Stress), roller + tangential grip for `simple_shear` (the "bottom plate"), and a full base clamp for `shear` (end shear is defined by its clamped base). Lateral contraction stays free everywhere it physically is, and the remaining rigid-body modes are removed by a minimal set of corner anchors that carry zero load. A homogeneous load case therefore produces the theoretically homogeneous stress state (zero lateral stress in uniaxial tension, exactly affine deformation). This is the mechanics-standard treatment for material-parameter calibration and the default. |
-| `full_clamp` | `full`, `legacy`, `clamp`, `clamped`, `face`, `faces`, `fullface`, `fullside` | **Statically indeterminate** legacy support: the support face is fully clamped in every direction (and the loaded face translated rigidly). Clamping suppresses lateral contraction at the face, which introduces spurious lateral stress / Poisson "locking" in a boundary layer near the clamp. Use it only when the physical test really glued or clamped the specimen face and that structural effect is part of the data. |
+### 2D mode and lateral contraction
 
-`minimal_anchor` is the default: for calibrating material parameters from
-nominally homogeneous tests it is the correct choice, because the clamping
-artifact of `full_clamp` would otherwise be fitted into the material
-parameters. Choose `full_clamp` deliberately, per experiment, when the
-boundary-layer effect is genuinely present in the measured data. Under
-Force/Stress control the total load is distributed over the loaded face with
-consistent (area-weighted, `∫N dΓ`) nodal forces, so a uniform traction is
-reproduced exactly on any mesh and element order. The same
-option can be set per-experiment by adding a `boundary_handling` key on the
-experiment sheet's local config block (the config sheet's
-`Tab-overwritable` column controls whether per-experiment overrides are
-allowed for a given key).
+Setting any entry of `dimensions` or `num_elements` to `0` activates 2D mode on the remaining two axes.
+If `num_elements` has `0` while `dimensions` specifies a positive length on that axis, that length is set as the physical specimen thickness.
+Plane stress vs. plane strain is selected by `plane_stress`/`plane_strain`, or else by `allow_lateral_contraction_*` on the dropped axis (`true` gives plane stress, `false` gives plane strain).
+2D simulations always run with the FE solver (even when `solver` is set to `qp` or `qp_checked`).
+Check your chosen model for 2D plane stress support (unsupported combinations error at startup).
 
-For perfectly homogeneous load cases there is also a way to sidestep the
-boundary-condition question entirely: the single-material-point solver
-(`solver = qp`, next section) imposes the exact target state with no
-boundary at all.
+### Experiment overrides
 
-### `solver` keyword
+An experiment sheet can include a `Setting | Value` header anywhere on the sheet to set settings different from `config`; this can override any supported runtime, geometry, or per-experiment output setting locally (for example `boundary_handling`, `allow_lateral_contraction_*`, `solver`, `newton_tol`, `error_factor`, or geometry).
+Global run-wide settings (`method`, `max_iterations`, `pop_size`, `seed`, `save_best_every`, `penalty_value`, `save_plots`, `save_input_plots`, `preview_plot_every`) are global-only (via `config` sheet).
 
-| Value | Aliases | What it does |
-|-------|---------|--------------|
-| `fe` | (default) | Full finite-element simulation of the specimen. |
-| `qp` | `pointwise`, `point`, `material_point`, `homogeneous`, `0d` | Homogeneous single-material-point driver: for a uniaxial (`normal`) load case on the built-in box setup, the constitutive model is driven at one quadrature point and the lateral/mixed stress-strain control is solved locally — no grid, assembly, or global solve per objective evaluation. No FE cross-checks are run; you assert the load case is homogeneous. |
-| `qp_checked` | `qp_check`, `checked`, `qp_validated`, `validated`, `qp_fe` | Same single-point driver, but cross-validated against full FE twice: at startup per experiment at the start parameters (a mismatch silently falls that experiment back to FE, `calibrate_qp_solver!`), and once more at the final best-fit parameters (a mismatch is loudly reported, `final_check_qp_solver`). |
+## Material model sheet
 
-The QP path reports the same output measures as the FE path (Cauchy stress,
-small symmetric-gradient strain, nominal reaction force), so results are
-directly comparable. Both QP modes are hard-gated: they only engage for 3D
-`normal` load cases on the default box setup — anything else falls back to
-FE with a warning. QP experiments produce no VTK field output (a material
-point has no mesh). Use `qp_checked` unless the startup FE reference runs
-are themselves prohibitively expensive.
+The material model sheet uses eight columns: `ID | Parameters | Lower bound | Initial value | Upper bound | Type | Formula | Notes`.
 
-### `max_sim_steps` budget
+Allowed values in the `Type` column:
 
-Upper bound on the number of *accepted* adaptive timesteps per simulation
-(default `max(1000, 25 * num_simsteps)`). During optimization, pathological
-parameter candidates can make the adaptive timestep collapse and the
-simulation grind through millions of tiny steps; the budget converts that
-into a fast penalty so the optimizer moves on. Raise it only if a
-legitimate simulation really needs more resolved steps than the default
-allows.
+- `default` optimizes the parameter between `Lower bound` and `Upper bound` (blank bounds default to `0.0` and `9_999_999.0`; a blank `Initial value` defaults to `(Lower bound + Upper bound) / 2` only when both bounds are given explicitly).
+- `fixed` holds the parameter constant at `Initial value`.
+- `set by` computes the parameter from an arithmetic expression in the `Formula` column using other parameters on the same sheet (for example `tau2 = tau1 / 10`); parameters using `set by` are therefore no design variables but depend on the expression defined in the `Formula` cell.
 
-### Lateral-contraction flags
+Any extra column beyond those eight defines a named parameter set that you can evaluate via `run_optimization(xlsx_path; mode="<column header name>")`.
 
-The four flags `allow_lateral_contraction`, `allow_lateral_contraction_x`,
-`allow_lateral_contraction_y`, `allow_lateral_contraction_z` independently
-gate whether each face of the specimen is free to contract. The global
-`allow_lateral_contraction` (default `true`) is a convenience that
-broadcasts to all three axes; per-axis flags take precedence when both are
-set.
+### Indexed parameters for branch and Ogden models
 
-In **2D** mode the dropped axis is treated specially: if its
-`allow_lateral_contraction_*` flag is `true`, the Fitter assumes plane
-stress; if `false`, plane strain. The `plane_stress` / `plane_strain` config
-keys can override this directly.
-
----
-
-## Material sheet
-
-One sheet per material model. The sheet name must match a known material
-(case- and punctuation-insensitive); the supported ones (current registry)
-are:
-
-| Sheet name | `display_name` | Class |
-|------------|----------------|-------|
-| `Hooke` | `Hooke` | Linear elastic |
-| `NeoHooke` | `NeoHooke` | Hyperelastic |
-| `VEPD_Detrez_AD` | `VEPD_Detrez_AD` | Viscoelastic-plastic-damage |
-| `VEVP_Zhao_AD` | `VEVP_Zhao_AD` | Viscoelastic-viscoplastic |
-| `VEVP_Mustafa_AD` | `VEVP_Mustafa_AD` | Viscoelastic-viscoplastic |
-
-`src/ConfigParser.jl:MATERIAL_MODEL_REGISTRY` is the source of truth.
-
-Eight columns: `ID | Parameters | Lower bound | Initial value | Upper bound
-| Type | Formula | Notes`.
-
-| Column | Purpose |
-|--------|---------|
-| `ID` | Optimizer ID (auto-incremented if blank) |
-| `Parameters` | Parameter name; the Fitter lowercases and trims it |
-| `Lower bound` / `Upper bound` | Optimization search range (default `[0.0, 9_999_999.0]`) |
-| `Initial value` | Optimizer start point; if blank, `(min + max) / 2` |
-| `Type` | `default` (optimized), `fixed` (constant), `set by` (derived from a formula) |
-| `Formula` | An expression in terms of other parameter names, e.g. `1/tau` (only for `set by` rows) |
-| `Notes` | Free text, ignored |
-| Any other column header | A *named parameter set* (see below) |
-
-### Named parameter sets
-
-Any header in the material sheet that is not one of the canonical eight is
-treated as the name of a *named parameter set*. A named set is a column of
-values for the row's parameter; you can refer to one by passing
-`mode = "<set name>"` to `run_optimization`, and the Fitter will evaluate a
-single simulation at that set of values (useful for quick
-"what does parameter combination X predict?" runs).
-
----
+Models that accept a variable number of branches or terms take numbered parameter groups starting at `1` with no fixed upper limit: `VEPD_Detrez2010` takes Maxwell pairs `G1`/`tau1`, `G2`/`tau2`, ..., `VEVP_MOAMMM` takes `KK1`/`k1`/`GG1`/`g1`, `KK2`/`k2`/`GG2`/`g2`, ..., and `Ogden` takes either scalar `mu`/`alpha`/`kappa` or term pairs `mu1`/`alpha1`, `mu2`/`alpha2`, ... with `kappa`.
 
 ## Experiment sheets
 
-Every other sheet is treated as one experiment. The first row is the column
-headers (e.g. `Time`, `Force_X`, `Disp_X`); the second row carries the role
-markers `INPUT` (column that drives the simulation) and `TARGET` (column the
-Fitter tries to match). Rows below the headers contain the time series.
+Besides the `config` and material model sheet, every other sheet in the `.xlsx` not starting with `_` contains reference data:
+Row 1 contains column headers, row 2 marks `INPUT` or `TARGET`, and rows 3 onward hold the data.
+One column named `Time` supplies timestamps.
+Headers follow `<Quantity>_<Direction>`:
 
-### Header parsing
+| Quantity token | Role as `INPUT` | Role as `TARGET` |
+|---|---|---|
+| `Disp` | Prescribed face displacement | Net loaded face displacement (or lateral contraction) |
+| `Strain` | Engineering axial strain ($\varepsilon = \Delta L / L_0$, applied as $\varepsilon L_0$) for normal directions (`X`, `Y`, `Z`); engineering shear strain ($\gamma = 2\varepsilon_{ij}$, applied as $\gamma L_0$) for shear directions (`XY`, `XZ`, `YZ`) | Volume-averaged engineering strain ($\mathrm{sym}(\nabla u)$): axial $\varepsilon$ for normal directions; engineering shear $\gamma = 2\varepsilon_{ij}$ for shear directions (exported VTU fields keep tensorial $\varepsilon_{ij}$) |
+| `Force` | Total force applied to the loaded face | Reaction force on the loaded face |
+| `Stress` | True (Cauchy) stress (referenced to the deformed face area in finite strain) | True (Cauchy) stress averaged over the deformed volume |
+| `NominalStress` | Engineering (nominal / first Piola-Kirchhoff, PK1) stress referenced to initial area $A_0$ | Engineering (nominal / PK1) stress averaged over the reference volume |
 
-A column header of the form `<Quantity>_<Direction>` (e.g. `Disp_X`,
-`Force_XZ`, `Stress_Y`, `simple Shear XZ`) is parsed automatically. The
-parser is tolerant of whitespace, case, and an optional `simple` prefix on
-shear headers.
+Match `NominalStress` by writing `Nominal`, `Engineering`, or `PK1` alongside `Stress` (for example `Nominal Stress X` or `PK1 XX`).
+Directions `X`, `Y`, `Z` select normal loading; `XY`, `XZ`, `YZ` select shear.
+Shear `Strain` inputs (or any shear header containing `simple`) run simple shear (loaded and support faces remain parallel); `Disp`, `Force`, and `Stress` shear inputs without `simple` run cantilever-style shear (clamped base face, loaded face free to rotate).
 
-| Token | Meaning |
-|-------|---------|
-| Quantity ∈ {`Disp`, `Strain`, `Force`, `Stress`} | Sets the simulation control (`control` field on the experiment) |
-| `Disp`    | Displacement control: the input is a displacement; the target is the reaction force |
-| `Strain`  | Strain control: the input is a strain (interpreted as `eps * L0`); the target is the reaction force |
-| `Force`   | Force control: the input is a total force; the target is the resulting displacement |
-| `Stress`  | Stress control: the input is a stress (interpreted as `sigma * A0`); the target is the resulting displacement |
-| Direction ∈ {`X`, `Y`, `Z`} (normal) or {`XY`, `XZ`, `YZ`} (shear) | Sets the load direction |
-| Prefix `simple` (shear only) | Marks a "true" simple-shear loading and steers the boundary handling on the support face |
+For Poisson ratio targets, use column headers such as `poisson_xy` or `nu_xy` (first letter axial, second is lateral) to evaluate $-\varepsilon_{\text{lateral}} / \varepsilon_{\text{axial}}$ from engineering strains, or a single-letter header such as `poisson_x` to average the two perpendicular lateral strains (for `_x` as $-\tfrac{1}{2}(\varepsilon_{yy} + \varepsilon_{zz}) / \varepsilon_{xx}$).
+Lateral contraction must be allowed on the measured axes, and steps whose axial strain magnitude is below `poisson_eps` from `config` are skipped automatically (alternatively, you can also exclude near-zero strain rows at the start via `Factor = 0`; see [Weighting and excluding data points](#weighting-and-excluding-data-points-via-factor-and-slope-factor)).
 
-`load_case` is derived from the combination of `Quantity` and `Direction`:
+Reaction forces use the positive-tension convention (positive under tension, negative under compression).
 
-| Input | Direction | `load_case` |
-|-------|-----------|-------------|
-| `Disp_X` / `Force_X` / `Strain_X` / `Stress_X` | normal | `normal` |
-| `Disp_XY` / `Force_XY` / ... | shear with the `simple` prefix | `simple_shear` |
-| `Disp_XY` / `Force_XY` / ... | shear without the `simple` prefix | `shear` |
+### Time stepping and interpolation
 
-(The "structural end-shear" `shear` case is the legacy clamped-base-plate
-setup; `simple_shear` is the textbook idealization.)
+The simulation does not run at every timestamp listed on an experiment sheet: it advances on its own time grid set by `num_simsteps` (plus `start_timestep`, `max_timestep`, and adaptive step halving), always evaluating the first nonzero timestamp and the final active timestamp.
+At each simulation time $t$, the prescribed `INPUT` is linearly interpolated from the sheet's `Time` and `INPUT` columns, so a larger time step simply steps across intermediate reference rows.
 
-### `control` field
+However, to force the solver to land exactly on specific timestamps (for example sharp load peaks, unloading reversals, or hold corners), add an optional column anywhere in the sheet with `Enforce` in the header and mark the corresponding rows with `true` or `1` (blank, `false`, or `0` leaves them unconstrained; this is the default behavior described in the prior sentences).
+Evaluations of enforced timestamps do not shrink the adaptive step size afterwards.
 
-The experiment's `control` value is set to the input's `Quantity` token
-exactly as parsed (`Disp`, `Strain`, `Force`, or `Stress`; case-preserving).
-This is the string the simulation runner compares against to decide which
-constraint to apply (`if control == "Disp"` etc.). Make sure it is one of
-those four capitalized values; lowercase is silently treated as "Disp"
-fallback and the load will not be applied.
+For error evaluation, each simulated `TARGET` curve $y^{\text{sim}}(t)$ is linearly interpolated back onto the active reference timestamps $t_i$ (those with nonzero `Factor` or `Slope factor`; see [Weighting and excluding data points](#weighting-and-excluding-data-points-via-factor-and-slope-factor)).
+If the final rows of all targets are excluded (`Factor = 0` or blank), the simulation stops at the last active timestamp.
 
-### Error metric
+### Weighting and excluding data points via `Factor` and `Slope factor`
 
-Per TARGET: `mean((factor * (sim - ref) / rms(ref))^2)`, plus an optional slope term scaled by the global `slope_error_factor`. The experiment total is multiplied by the global `error_factor`. Each TARGET is therefore self-normalized (forces, strains and Poisson ratios count equally); use per-column `factor` to re-balance. Blank/zero `factor` cells mask that step; masked steps are listed as INFO at parse time.
+Each target's error $\epsilon$ combines the RMS-normalized simulation-to-reference value mismatch and a time derivative (slope) mismatch, scaled by `error_factor` ($w_{\text{err}}$):
 
-### Poisson TARGETs (`poisson_xy`, `nu_xy`, …)
+$$
+\epsilon = w_{\text{err}} \left[
+\frac{1}{N_{\text{val}}} \sum_{i} \left[ f_i \, \frac{y^{\text{sim}}(t_i) - y^{\text{ref}}(t_i)}{\operatorname{RMS}(y^{\text{ref}})} \right]^2
++ w_{\text{slope}} \, \frac{1}{N_{\text{slope}}} \sum_{j} \left[ s_j \, \frac{\dot{y}^{\text{sim}}(t_j) - \dot{y}^{\text{ref}}(t_j)}{\operatorname{RMS}(\dot{y}^{\text{ref}})} \right]^2
+\right]
+$$
 
-A `Poisson`/`nu`/`transverse` TARGET with a two-letter direction (first = axial, second = lateral) fits the per-step ratio `sim_poisson = -strain_lateral / strain_axial` against reference ratios computed the same way.
-A single-letter direction (e.g. `poisson_x`) uses the mean of both transverse strains as lateral, which matches the pair form for isotropic materials and averages the anisotropy otherwise.
-INPUT drives the axial direction (e.g. `Strain_X` + TARGET `poisson_xy`); lateral faces must be free (`allow_lateral_contraction`).
-Works in FE and QP drivers.
-Mask `axial ≈ 0` steps with `factor 0`.
+where $y^{\text{sim}}$ and $y^{\text{ref}}$ are the simulated and reference target values evaluated at reference timestamps $t_i$ and $t_j$, $\dot{y} = \mathrm{d}y/\mathrm{d}t$ denotes their central difference time derivatives, $\operatorname{RMS}(\cdot)$ is the root mean square of the reference series (ignoring blank/`NaN` entries), $w_{\text{slope}}$ is `slope_error_factor`, and $f_i$ (`Factor`) and $s_j$ (`Slope factor`) are the individual weighting factors for each reference data row.
+The first sum averages over the $N_{\text{val}}$ reference rows with nonzero `Factor`, and the second averages over the $N_{\text{slope}}$ interior reference rows (excluding the first and last row, where a central difference is undefined) with nonzero `Slope factor`.
 
-### `force_sign` convention
+Setting `Factor` ($f_i$; default = 1) and/or `Slope factor` ($s_j$; default = 0) is fully optional.
+Define them by adding columns with these headers immediately to the **left** of a `TARGET` column (in either order) to control individual time points:
 
-The Fitter captures the residual vector BEFORE `Ferrite.apply_zero!` so
-that, for displacement-controlled tests, the entries at the loaded face are
-the internal reaction force. With Ferrite's assembly sign
-(`assemble!(..., -re_local)`) the reaction at the loaded face is `+F` for a
-tensile test, and the Fitter multiplies by `force_sign = -1.0` by default
-to report the user-facing reaction (positive = tension).
+- Positive weights scale a point's contribution relative to other points in the same target curve.
+- Setting `Factor` to `0` or leaving the cell blank excludes that time point from the value error (the simulation run itself is not affected).
+- `Slope factor` scales the local slope term when `slope_error_factor > 0` (when no `Slope factor` column is given, no slope error is evaluated for that target).
 
-Override by setting `force_sign = +1.0` in the experiment's `Runtime` block
-or via the per-experiment config override if you already use the
-`-R_int` sign convention.
+## Custom material models and geometries
 
----
+To fit a custom constitutive model from `FerriteSolidMechanics`, pass a builder function `my_builder(p::Dict) -> AbstractMaterial` as the second positional argument:
 
-## Per-experiment config block
+```julia
+using FerriteMaterialFitter
 
-Some experiment sheets can override global config settings. The
-`Tab-overwritable` column in the `config` sheet gates which keys are
-overrideable; if an experiment has its own `Setting | Value` table (anywhere
-in the sheet, typically at the bottom), those rows are merged onto the
-`Runtime` block for that experiment.
+my_builder(p::Dict) = MyMaterial(p["k1"], p["k2"])
+run_optimization(xlsx_path, my_builder)
+```
 
-Per-experiment overrides are most commonly used for:
+When passing `my_builder`, the workbook's material model sheet can have any name as long as it uses the standard parameter table columns (see [Material model sheet](#material-model-sheet)).
+To make a custom model directly available by sheet name without passing `my_builder`, register it in `MATERIAL_MODEL_REGISTRY` in `src/ConfigParser.jl`.
 
-- `boundary_handling`: pick `minimal_anchor` for one shear test and
-  `full_clamp` for another.
-- `allow_lateral_contraction_x/_y/_z`: e.g. lock a particular face to mimic
-  a plane-strain or plane-stress condition.
-- `newton_tol` / `newton_max_iters`: tighten convergence for a particularly
-  delicate test.
+To replace the default box mesh and boundary conditions, pass a custom setup builder as the third positional argument (`run_optimization(xlsx_path, nothing, my_setup_builder)`) matching the signature and return tuple of `default_build_fe_setup` in `src/DefaultFESetup.jl`.

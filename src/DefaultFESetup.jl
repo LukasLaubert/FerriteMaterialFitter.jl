@@ -12,15 +12,11 @@ const AXIS_TO_MIN_FACE = Dict("x" => "left", "y" => "bottom", "z" => "back")
 const AXIS_TO_MAX_FACE = Dict("x" => "right", "y" => "top", "z" => "front")
 
 function anchor_vertex_predicate(dims, flags::NTuple{3,Int}, spatial_dim::Int=3)
-    return x -> all(isapprox(x[i], flags[i] == 0 ? 0.0 : dims[i]; atol=1e-8) for i in 1:spatial_dim)
+    return x -> all(isapprox(x[i], flags[i] == 0 ? 0.0 : dims[i]; atol=1e-9 * max(1.0, Float64(dims[i]))) for i in 1:spatial_dim)
 end
 
 function add_anchor_vertex!(grid, name::String, dims, flags::NTuple{3,Int})
     Ferrite.addvertexset!(grid, name, anchor_vertex_predicate(dims, flags, length(dims)))
-end
-
-function local_axis_index(axis::String)
-    return AXIS_TO_INDEX[axis]
 end
 
 function rigid_mode_row(point::Vector{Float64}, component::Int, spatial_dim::Int)
@@ -188,20 +184,21 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         axes_avail = ("x", "y", "z")
     end
 
-    tangent_axes = [ax for ax in axes_avail if ax != face_normal_axis]
-
     # Define boundary sets robustly using coordinate predicates
     for key in ["left", "right", "bottom", "top", "front", "back"]
         delete!(grid.facetsets, key)
     end
-    local_dims = is_2d ? [dims[kept_axes[1]], dims[kept_axes[2]]] : dims
-    Ferrite.addfacetset!(grid, "left", x -> x[1] ≈ 0.0)
-    Ferrite.addfacetset!(grid, "right", x -> x[1] ≈ local_dims[1])
-    Ferrite.addfacetset!(grid, "bottom", x -> x[2] ≈ 0.0)
-    Ferrite.addfacetset!(grid, "top", x -> x[2] ≈ local_dims[2])
+    local_dims = is_2d ? [dims[kept_axes[1]], dims[kept_axes[2]]] : Float64.(dims)
+    atol_x = 1e-9 * max(1.0, local_dims[1])
+    atol_y = 1e-9 * max(1.0, local_dims[2])
+    Ferrite.addfacetset!(grid, "left", x -> isapprox(x[1], 0.0; atol=atol_x))
+    Ferrite.addfacetset!(grid, "right", x -> isapprox(x[1], local_dims[1]; atol=atol_x))
+    Ferrite.addfacetset!(grid, "bottom", x -> isapprox(x[2], 0.0; atol=atol_y))
+    Ferrite.addfacetset!(grid, "top", x -> isapprox(x[2], local_dims[2]; atol=atol_y))
     if !is_2d
-        Ferrite.addfacetset!(grid, "back", x -> x[3] ≈ 0.0)
-        Ferrite.addfacetset!(grid, "front", x -> x[3] ≈ local_dims[3])
+        atol_z = 1e-9 * max(1.0, local_dims[3])
+        Ferrite.addfacetset!(grid, "back", x -> isapprox(x[3], 0.0; atol=atol_z))
+        Ferrite.addfacetset!(grid, "front", x -> isapprox(x[3], local_dims[3]; atol=atol_z))
     end
 
     min_face = AXIS_TO_MIN_FACE[face_normal_axis]
@@ -213,7 +210,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
     runtime = get(exp_config, "Runtime", Dict())
     boundary_handling = parse_boundary_handling(get(runtime, "boundary_handling", "minimal_anchor"))
     
-    # Map 2D local axes to global x/y/z names for contraction flags
+    # Map 2D local plane axes (1, 2) back to global x/y/z names so lateral contraction flags stay tied to global directions
     global_axis_names_list = ["x", "y", "z"]
     function get_global_axis_str(local_ax_str::String)
         is_2d ? global_axis_names_list[kept_axes[AXIS_TO_INDEX[local_ax_str]]] : local_ax_str
@@ -239,6 +236,8 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         push!(occupied_face_components, (face, component))
         push!(active_prescribed_face_components, (face, component))
     end
+
+    involved_axes = Set([face_normal_axis, load_component])
 
     if boundary_handling == "full_clamp"
         if load_case == "simple_shear"
@@ -280,18 +279,15 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
             end
         end
 
-        # Legacy lateral contraction rules
-        involved_axes = Set([face_normal_axis, load_component])
+        # Legacy lateral contraction rules (only constrain axes strictly transverse to the loading)
         for axis in axes_avail
             idx = AXIS_TO_INDEX[axis]
             min_f = AXIS_TO_MIN_FACE[axis]
             max_f = AXIS_TO_MAX_FACE[axis]
 
             if !allow_contract[axis]
-                if !(load_case == "normal" && axis == load_component)
-                    if load_case != "normal" || axis != face_normal_axis
-                        add_face_zero!(min_f, idx)
-                    end
+                if !(axis in involved_axes)
+                    add_face_zero!(min_f, idx)
                     add_face_zero!(max_f, idx)
                 end
             else
@@ -302,7 +298,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         end
     else
         if load_case == "simple_shear"
-            # Bottom-plate grip: fix the tangential min-face component so shear enters as distributed traction
+            # Bottom plate grip: fix the tangential min face component so shear enters as distributed traction
             add_face_zero!(min_face, normal_idx)
             add_face_zero!(min_face, component_idx)
             add_face_zero!(max_face, normal_idx)
@@ -327,6 +323,7 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
 
         for axis in axes_avail
             allow_contract[axis] && continue
+            axis in involved_axes && continue
             idx = AXIS_TO_INDEX[axis]
             add_face_zero!(AXIS_TO_MIN_FACE[axis], idx)
             add_face_zero!(AXIS_TO_MAX_FACE[axis], idx)
@@ -337,15 +334,27 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
 
     close!(ch)
 
-    face_dofs = Dict{String,Vector{Int}}()
-    for axis in axes_avail
-        tmp = ConstraintHandler(dh)
-        add!(tmp, Dirichlet(:u, getfacetset(grid, max_face), (x, t) -> [0.0], [AXIS_TO_INDEX[axis]]))
-        close!(tmp)
-        face_dofs[axis] = copy(tmp.prescribed_dofs)
-    end
+    all_max_face_dofs = Dict{Tuple{String,String},Vector{Int}}()
+    all_min_face_dofs = Dict{Tuple{String,String},Vector{Int}}()
+    for face_ax in axes_avail
+        max_f = AXIS_TO_MAX_FACE[face_ax]
+        min_f = AXIS_TO_MIN_FACE[face_ax]
+        for comp_ax in axes_avail
+            cidx = AXIS_TO_INDEX[comp_ax]
+            tmp_max = ConstraintHandler(dh)
+            add!(tmp_max, Dirichlet(:u, getfacetset(grid, max_f), (x, t) -> [0.0], [cidx]))
+            close!(tmp_max)
+            all_max_face_dofs[(face_ax, comp_ax)] = copy(tmp_max.prescribed_dofs)
 
-    # Consistent nodal weights for uniform traction avoid corner/edge overload
+            tmp_min = ConstraintHandler(dh)
+            add!(tmp_min, Dirichlet(:u, getfacetset(grid, min_f), (x, t) -> [0.0], [cidx]))
+            close!(tmp_min)
+            all_min_face_dofs[(face_ax, comp_ax)] = copy(tmp_min.prescribed_dofs)
+        end
+    end
+    face_dofs = Dict{String,Vector{Int}}(axis => all_max_face_dofs[(face_normal_axis, axis)] for axis in axes_avail)
+
+    # Consistent nodal weights w_i = ∫ N_i dΓ distribute uniform traction without overloading corners/edges on quadratic elements
     w_face = zeros(ndofs(dh))
     for facet in FacetIterator(dh, getfacetset(grid, max_face))
         reinit!(fv, facet)
@@ -374,9 +383,14 @@ function default_build_fe_setup(exp_name::String, exp_config::Dict, global_model
         "global_component_idx" => global_component_idx,
         "face_normal_axis" => face_normal_axis,
         "load_component" => load_component,
+        "load_case" => load_case,
         "loaded_face" => max_face,
         "face_dofs" => face_dofs,
+        "all_max_face_dofs" => all_max_face_dofs,
+        "all_min_face_dofs" => all_min_face_dofs,
         "face_dof_weights" => face_dof_weights,
+        "fv" => fv,
+        "quadrature_order" => order + 1,
         "is_2d" => is_2d,
         "element_type" => element_type,
         "cell_type" => concrete_element_type,

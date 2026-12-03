@@ -5,11 +5,9 @@ const CONFIG_KEY_ALIASES = Dict(
     "method" => ("method", "optimization_method", "optimizer", "optimization method"),
     "max_iterations" => ("max_iterations", "max_iter", "iterations", "max iterations"),
     "pop_size" => ("pop_size", "population_size", "swarm_size", "particles", "population", "swarm size", "pop size"),
-    "force_sign" => ("force_sign", "force sign", "reaction_sign", "reaction sign"),
     "seed" => ("seed", "random_seed", "rng_seed", "random seed"),
     "poisson_eps" => ("poisson_eps", "poisson epsilon", "poisson_tol", "poisson tolerance"),
     "save_best_every" => ("save_best_every", "save best every", "snapshot_every"),
-    "save_best_mode" => ("save_best_mode", "save best mode", "snapshot_mode"),
     "save_plots" => ("save_plots", "plots", "save plots"),
     "save_input_plots" => ("save_input_plots", "input_plots", "save input plots"),
     "save_csv" => ("save_csv", "csv", "save csv"),
@@ -71,51 +69,72 @@ function _optional_param(params::Dict, default, names::String...)
     return default
 end
 
-function _branch_vectors(params::Dict, modulus_prefix::String, time_prefix::String; max_branches::Int=20)
-    moduli = Float64[]
-    times = Float64[]
-    for i in 1:max_branches
-        modulus_key = "$(modulus_prefix)$(i)"
-        time_key = "$(time_prefix)$(i)"
-        if haskey(params, modulus_key) && haskey(params, time_key)
-            push!(moduli, params[modulus_key])
-            push!(times, params[time_key])
+function _indexed_param_groups(params::Dict, prefixes::Tuple{Vararg{String}}; model_name::String, group_label::String="branch", require_nonempty::Bool=true)
+    indices = Set{Int}()
+    for key in keys(params)
+        key_str = string(key)
+        for prefix in prefixes
+            startswith(key_str, prefix) || continue
+            suffix = key_str[(ncodeunits(prefix)+1):end]
+            (!isempty(suffix) && suffix[1] != '0' && all(isdigit, suffix)) || continue
+            push!(indices, parse(Int, suffix))
         end
     end
-    return moduli, times
+    sorted_indices = sort!(collect(indices))
+    vectors = ntuple(_ -> Float64[], length(prefixes))
+    for i in sorted_indices
+        keys_i = ntuple(j -> "$(prefixes[j])$(i)", length(prefixes))
+        present = ntuple(j -> haskey(params, keys_i[j]), length(prefixes))
+        if !all(present)
+            missing_keys = [keys_i[j] for j in eachindex(prefixes) if !present[j]]
+            error("Incomplete $model_name $group_label $i: missing $(join(missing_keys, ", ")).")
+        end
+        for j in eachindex(prefixes)
+            push!(vectors[j], Float64(params[keys_i[j]]))
+        end
+    end
+    if require_nonempty && isempty(sorted_indices)
+        example = join(["$(p)1" for p in prefixes], ", ")
+        error("$model_name requires at least one complete $group_label ($example).")
+    end
+    return vectors
 end
 
-function _parameter_names(prefix::String, n::Int)
-    return ["$(prefix)$(i)" for i in 1:n]
+function _is_known_material_param(name::AbstractString, registry_entry::Dict)
+    name in registry_entry["known_parameters"] && return true
+    for prefix in get(registry_entry, "indexed_prefixes", ())
+        startswith(name, prefix) || continue
+        suffix = name[(ncodeunits(prefix)+1):end]
+        if !isempty(suffix) && suffix[1] != '0' && all(isdigit, suffix)
+            return true
+        end
+    end
+    return false
 end
 
-function _ogden_parameters(params::Dict; max_terms::Int=8)
-    if haskey(params, "mu")
+function _ogden_parameters(params::Dict)
+    if haskey(params, "mu") || haskey(params, "alpha")
+        has_mu = haskey(params, "mu")
+        has_alpha = haskey(params, "alpha")
+        has_mu == has_alpha || error("Incomplete Ogden term: `$(has_mu ? "mu" : "alpha")` is defined without `$(has_mu ? "alpha" : "mu")`.")
         return _param(params, "mu"), _param(params, "alpha"), _param(params, "kappa")
     end
-
-    mu = Float64[]
-    alpha = Float64[]
-    for i in 1:max_terms
-        mu_key = "mu$(i)"
-        alpha_key = "alpha$(i)"
-        if haskey(params, mu_key) && haskey(params, alpha_key)
-            push!(mu, params[mu_key])
-            push!(alpha, params[alpha_key])
-        end
-    end
-    isempty(mu) && error("Ogden requires either scalar mu/alpha or term pairs mu1/alpha1, mu2/alpha2, ...")
+    mu, alpha = _indexed_param_groups(params, ("mu", "alpha"); model_name="Ogden", group_label="term")
     return mu, alpha, _param(params, "kappa")
 end
 
-const _DETREZ_BRANCH_PARAMS = vcat(_parameter_names("G", 20), _parameter_names("tau", 20))
-const _MOAMMM_BRANCH_PARAMS = vcat(_parameter_names("KK", 8), _parameter_names("k", 8), _parameter_names("GG", 8), _parameter_names("g", 8))
-const _OGDEN_TERM_PARAMS = vcat(_parameter_names("mu", 8), _parameter_names("alpha", 8))
+function _wrap_material_2d(mat::FerriteSolidMechanics.AbstractMaterial, params::Dict)
+    get(params, "is_2d", 0.0) > 0.5 || return mat
+    is_ps = get(params, "is_plane_stress", 1.0) > 0.5
+    if is_ps && mat isa VEVP_Zhao2021_AT
+        throw(ArgumentError("VEVP_Zhao2021_AT does not support 2D PlaneStress; use VEVP_Zhao2021_AD for 2D PlaneStress or switch to PlaneStrain."))
+    end
+    return is_ps ? PlaneStress(mat) : PlaneStrain(mat)
+end
 
 const MATERIAL_MODEL_REGISTRY = Dict(
     "hooke" => Dict(
         "display_name" => "Hooke",
-        "aliases" => String[],
         "known_parameters" => Set(["E", "nu"]),
         "builder" => params -> begin
             is_2d = get(params, "is_2d", 0.0) > 0.5
@@ -129,102 +148,95 @@ const MATERIAL_MODEL_REGISTRY = Dict(
     ),
     "neohooke" => Dict(
         "display_name" => "NeoHooke",
-        "aliases" => String[],
         "known_parameters" => Set(["E", "nu"]),
-        "builder" => params -> NeoHooke(params["E"], params["nu"]),
+        "builder" => params -> _wrap_material_2d(NeoHooke(params["E"], params["nu"]), params),
     ),
     "arrudaboyce" => Dict(
         "display_name" => "ArrudaBoyce",
-        "aliases" => ["Arruda_Boyce"],
         "known_parameters" => Set(["mu", "kappa", "N"]),
-        "builder" => params -> ArrudaBoyce(_param(params, "mu"), _param(params, "kappa"), params["N"]),
+        "builder" => params -> _wrap_material_2d(ArrudaBoyce(_param(params, "mu"), _param(params, "kappa"), params["N"]), params),
     ),
     "mooneyrivlin" => Dict(
         "display_name" => "MooneyRivlin",
-        "aliases" => ["Mooney_Rivlin"],
         "known_parameters" => Set(["C10", "C01", "kappa"]),
-        "builder" => params -> MooneyRivlin(params["C10"], params["C01"], _param(params, "kappa")),
+        "builder" => params -> _wrap_material_2d(MooneyRivlin(params["C10"], params["C01"], _param(params, "kappa")), params),
     ),
     "ogden" => Dict(
         "display_name" => "Ogden",
-        "aliases" => String[],
-        "known_parameters" => Set(vcat(["mu", "alpha", "kappa"], _OGDEN_TERM_PARAMS)),
+        "known_parameters" => Set(["mu", "alpha", "kappa"]),
+        "indexed_prefixes" => ("mu", "alpha"),
         "builder" => params -> begin
             mu, alpha, kappa = _ogden_parameters(params)
-            Ogden(mu, alpha, kappa)
+            _wrap_material_2d(Ogden(mu, alpha, kappa), params)
         end,
     ),
     "j2plasticity" => Dict(
         "display_name" => "J2Plasticity",
-        "aliases" => ["J2_Plasticity"],
         "known_parameters" => Set(["E", "nu", "sigma0", "H"]),
-        "builder" => params -> J2Plasticity(params["E"], params["nu"], params["sigma0"], params["H"]),
+        "builder" => params -> _wrap_material_2d(J2Plasticity(params["E"], params["nu"], params["sigma0"], params["H"]), params),
     ),
     "vepddetrez2010" => Dict(
         "display_name" => "VEPD_Detrez2010",
-        "aliases" => ["VEPD_Detrez_AD", "VEPDDetrez"],
-        "known_parameters" => Set(vcat([
+        "known_parameters" => Set([
             "E", "nu", "R0", "Q", "b", "alpha", "beta", "N_ab", "mu_ab",
-        ], _DETREZ_BRANCH_PARAMS)),
+        ]),
+        "indexed_prefixes" => ("G", "tau"),
         "builder" => params -> begin
-            G_vec, tau_vec = _branch_vectors(params, "G", "tau"; max_branches=20)
-            isempty(G_vec) && error("VEPD_Detrez2010 requires at least one complete Maxwell branch (e.g. G1 and tau1).")
-            VEPD_Detrez2010(
+            G_vec, tau_vec = _indexed_param_groups(params, ("G", "tau"); model_name="VEPD_Detrez2010", group_label="Maxwell branch")
+            _wrap_material_2d(VEPD_Detrez2010(
                 params["E"], params["nu"], params["R0"], params["Q"], params["b"],
                 params["alpha"], params["beta"], params["N_ab"], params["mu_ab"],
                 G_vec, tau_vec,
-            )
+            ), params)
         end,
     ),
     "vevpzhao2021ad" => Dict(
         "display_name" => "VEVP_Zhao2021_AD",
-        "aliases" => ["VEVP_Zhao_AD", "VEVPZhaoAD"],
         "known_parameters" => Set([
             "muE", "kappa", "NV", "beta", "alpha", "muVe", "muVN", "tauHat1", "tauHatN",
             "m1", "mN", "taucut1", "taucutN", "muV", "dt_scale",
         ]),
-        "builder" => params -> VEVP_Zhao2021_AD(
+        "builder" => params -> _wrap_material_2d(VEVP_Zhao2021_AD(
             params["muE"], params["kappa"], Int(round(_optional_param(params, 6.0, "NV"))),
             _optional_param(params, 0.0, "beta"), _optional_param(params, 0.0, "alpha"),
             params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
             params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"];
             dt_scale=_optional_param(params, 1.0, "dt_scale"),
-        ),
+        ), params),
     ),
     "vevpzhao2021at" => Dict(
         "display_name" => "VEVP_Zhao2021_AT",
-        "aliases" => ["VEVP_Zhao_AT", "VEVPZhaoAT"],
         "known_parameters" => Set([
             "muE", "kappa", "NV", "beta", "alpha", "muVe", "muVN", "tauHat1", "tauHatN",
             "m1", "mN", "taucut1", "taucutN", "muV", "dt_scale",
         ]),
-        "builder" => params -> VEVP_Zhao2021_AT(
+        "builder" => params -> _wrap_material_2d(VEVP_Zhao2021_AT(
             params["muE"], params["kappa"], Int(round(_optional_param(params, 6.0, "NV"))),
             _optional_param(params, 0.0, "beta"), _optional_param(params, 0.0, "alpha"),
             params["muVe"], params["muVN"], params["tauHat1"], params["tauHatN"],
             params["m1"], params["mN"], params["taucut1"], params["taucutN"], params["muV"];
             dt_scale=_optional_param(params, 1.0, "dt_scale"),
-        ),
+        ), params),
     ),
     "vevpmoammm" => Dict(
         "display_name" => "VEVP_MOAMMM",
-        "aliases" => ["VEVP_Mustafa_AD", "VEVPMustafaAD"],
-        "known_parameters" => Set(vcat([
+        "known_parameters" => Set([
             "order", "KK_inf", "GG_inf", "alpha", "nu_p", "eta", "p_exp",
             "sigmac0", "hc1", "hc2", "hcexp", "sigmat0", "ht1", "ht2", "htexp",
             "hb0", "hb1", "hb2",
-        ], _MOAMMM_BRANCH_PARAMS)),
-        "builder" => params -> VEVP_MOAMMM(
-            Int(round(params["order"])),
-            params["KK_inf"], params["GG_inf"], params["alpha"], params["nu_p"], params["eta"], params["p_exp"],
-            params["sigmac0"], params["hc1"], params["hc2"], params["hcexp"],
-            params["sigmat0"], params["ht1"], params["ht2"], params["htexp"],
-            params["hb0"], params["hb1"], params["hb2"],
-            [params["KK$(i)"] for i in 1:8],
-            [params["k$(i)"] for i in 1:8],
-            [params["GG$(i)"] for i in 1:8],
-            [params["g$(i)"] for i in 1:8],
-        ),
+        ]),
+        "indexed_prefixes" => ("KK", "k", "GG", "g"),
+        "builder" => params -> begin
+            KK, k, GG, g = _indexed_param_groups(params, ("KK", "k", "GG", "g"); model_name="VEVP_MOAMMM", group_label="Maxwell branch")
+            _wrap_material_2d(VEVP_MOAMMM(
+                Int(round(params["order"])),
+                params["KK_inf"], params["GG_inf"], params["alpha"], params["nu_p"], params["eta"], params["p_exp"],
+                params["sigmac0"], params["hc1"], params["hc2"], params["hcexp"],
+                params["sigmat0"], params["ht1"], params["ht2"], params["htexp"],
+                params["hb0"], params["hb1"], params["hb2"],
+                KK, k, GG, g,
+            ), params)
+        end,
     ),
 )
 
@@ -260,7 +272,7 @@ function parse_dimensions_value(x; integers::Bool=false)
         return length(vals) == 2 ? (integers ? [vals[1], vals[2], 0] : [vals[1], vals[2], 0.0]) : vals
     end
     str_val = replace(strip(string(x)), "," => ".")
-    parts = split(str_val, "x")
+    parts = split(str_val, r"[xX×]")
     vals = [parse(Float64, strip(p)) for p in parts]
     if length(vals) == 2
         push!(vals, 0.0) # default to dropping Z
@@ -319,7 +331,7 @@ function lookup_alias(name::AbstractString, alias_map::Dict{String,<:Tuple})
     return nothing
 end
 
-"""Shared 2D plane-stress resolution: explicit flags win, else the dropped axis
+"""Shared 2D plane stress resolution: explicit flags win, else the dropped-axis
 contraction flag decides (locked => plane strain). Used by Optimizer,
 SimulationRunner and material preflight so the three stay consistent."""
 function resolve_is_plane_stress(geom::Dict, runtime::Dict)::Bool
@@ -333,15 +345,10 @@ function resolve_is_plane_stress(geom::Dict, runtime::Dict)::Bool
 end
 
 function material_registry_key(sheetname::String)
-    norm = normalize_text(replace(sheetname, ".jl" => ""))
-    for key in keys(MATERIAL_MODEL_REGISTRY)
-        entry = MATERIAL_MODEL_REGISTRY[key]
-        if norm == key || norm == normalize_text(get(entry, "display_name", key))
+    cleaned = lowercase(strip(replace(sheetname, ".jl" => "")))
+    for (key, entry) in MATERIAL_MODEL_REGISTRY
+        if cleaned == lowercase(entry["display_name"])
             return key
-        end
-        aliases = get(entry, "aliases", String[])
-        for alias in aliases
-            norm == normalize_text(alias) && return key
         end
     end
     return nothing
@@ -357,10 +364,11 @@ function supported_material_sheets(sheetnames::Vector{String})
     return matches
 end
 
-"""Shared Runtime/Geometry/Output setter for global (`config` sheet) and per-experiment
+"""Shared Runtime/Geometry/Output setter for global (`config` sheet) and experiment
 sheet settings. Returns `true` when `canonical` was handled. Global-only keys
-(`method`, `seed`, …) live in `apply_workbook_setting!`; per-sheet callers
-silently ignore those so unknown-to-them keys keep their previous behavior."""
+(`method`, `max_iterations`, `pop_size`, `seed`, `save_best_every`,
+`penalty_value`, `save_plots`, `save_input_plots`, `preview_plot_every`) live
+in `apply_workbook_setting!`."""
 function apply_shared_workbook_setting!(runtime::Dict, geom::Dict, output::Dict, canonical::String, value)::Bool
     if canonical == "num_simsteps"
         runtime["num_simsteps"] = Int(round(parse_float_like(value)))
@@ -386,10 +394,6 @@ function apply_shared_workbook_setting!(runtime::Dict, geom::Dict, output::Dict,
         runtime["error_factor"] = parse_float_like(value)
     elseif canonical == "slope_error_factor"
         runtime["slope_error_factor"] = parse_float_like(value)
-    elseif canonical == "penalty_value"
-        runtime["penalty_value"] = parse_float_like(value)
-    elseif canonical == "force_sign"
-        runtime["force_sign"] = parse_float_like(value)
     elseif canonical == "poisson_eps"
         runtime["poisson_eps"] = parse_float_like(value)
     elseif canonical == "adaptive_timestep"
@@ -423,10 +427,6 @@ function apply_shared_workbook_setting!(runtime::Dict, geom::Dict, output::Dict,
         geom["interpolation_order"] = Int(round(parse_float_like(value)))
     elseif canonical == "element_type"
         geom["element_type"] = parse_element_type_value(value)
-    elseif canonical == "save_plots"
-        output["save_plots"] = parse_bool_like(value)
-    elseif canonical == "save_input_plots"
-        output["save_input_plots"] = parse_bool_like(value)
     elseif canonical == "save_csv"
         output["save_csv"] = parse_bool_like(value)
     elseif canonical == "save_vtk"
@@ -439,12 +439,25 @@ function apply_shared_workbook_setting!(runtime::Dict, geom::Dict, output::Dict,
         output["include_mismatch_in_csv"] = parse_bool_like(value)
     elseif canonical == "vtk_mode"
         output["vtk_mode"] = string(value)
-    elseif canonical == "preview_plot_every"
-        output["preview_plot_every"] = Int(round(parse_float_like(value)))
     else
         return false
     end
     return true
+end
+
+const _OPTIMIZATION_METHOD_MAP = Dict(
+    "particleswarm" => "ParticleSwarm",
+    "neldermead" => "NelderMead",
+    "blackboxoptim" => "BlackBoxOptim",
+    "fminbox" => "Fminbox",
+)
+
+function _normalize_optimization_method(value)
+    raw = strip(string(value))
+    norm = normalize_text(raw)
+    haskey(_OPTIMIZATION_METHOD_MAP, norm) && return _OPTIMIZATION_METHOD_MAP[norm]
+    known = sort!(collect(values(_OPTIMIZATION_METHOD_MAP)))
+    error("Unknown optimization method `$raw`. Known methods: $(join(known, ", ")).")
 end
 
 function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, value)
@@ -455,7 +468,7 @@ function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, va
     runtime = config["Runtime"]
 
     if canonical == "method"
-        opt["method"] = string(value)
+        opt["method"] = _normalize_optimization_method(value)
     elseif canonical == "max_iterations"
         opt["max_iter"] = Int(round(parse_float_like(value)))
     elseif canonical == "pop_size"
@@ -464,8 +477,14 @@ function apply_workbook_setting!(config::Dict{String,Any}, canonical::String, va
         opt["seed"] = Int(round(parse_float_like(value)))
     elseif canonical == "save_best_every"
         opt["save_best_every"] = Int(round(parse_float_like(value)))
-    elseif canonical == "save_best_mode"
-        opt["save_best_mode"] = string(value)
+    elseif canonical == "penalty_value"
+        runtime["penalty_value"] = parse_float_like(value)
+    elseif canonical == "save_plots"
+        out["save_plots"] = parse_bool_like(value)
+    elseif canonical == "save_input_plots"
+        out["save_input_plots"] = parse_bool_like(value)
+    elseif canonical == "preview_plot_every"
+        out["preview_plot_every"] = Int(round(parse_float_like(value)))
     elseif apply_shared_workbook_setting!(runtime, geom, out, canonical, value)
     else
         error("Unsupported workbook config key `$canonical`.")
@@ -482,7 +501,7 @@ function parse_boundary_handling(value)
     error("Unsupported boundary_handling `$(value)`. Use `minimal_anchor` or `full_clamp`.")
 end
 
-function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String)
+function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String; overridden_keys::AbstractSet{String}=Set{String}())
     dims = get(geom, "dimensions", [1.0, 1.0, 1.0])
     nels = get(geom, "nels", [1, 1, 1])
 
@@ -492,11 +511,17 @@ function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String)
     if length(dim_zeros) > 1 || length(nel_zeros) > 1
         error("Geometry in `$source_name` specifies multiple missing axes. Only one axis can be dropped for 2D.")
     end
+    if length(dim_zeros) == 1 && length(nel_zeros) == 1 && dim_zeros[1] != nel_zeros[1]
+        error("Geometry in `$source_name` drops different axes in `dimensions` (axis $(dim_zeros[1])) and `num_elements` (axis $(nel_zeros[1])).")
+    end
 
     dropped_axis = -1
     trigger_param = ""
 
-    if length(dim_zeros) == 1
+    if length(dim_zeros) == 1 && length(nel_zeros) == 1
+        dropped_axis = dim_zeros[1]
+        trigger_param = "both"
+    elseif length(dim_zeros) == 1
         dropped_axis = dim_zeros[1]
         trigger_param = "dimensions"
     elseif length(nel_zeros) == 1
@@ -510,17 +535,30 @@ function analyze_2d_geometry!(geom::Dict{String,Any}, source_name::String)
         geom["is_2d"] = true
         geom["dropped_axis"] = dropped_axis
         geom["kept_axes"] = kept
+        geom["_2d_trigger"] = trigger_param
 
-        # Promote 0 to 1 in nels/dims to keep 3D-style scaling defined; is_2d=true selects the 2D element
-        dims[dropped_axis] = 1.0
-        nels[dropped_axis] = 1
+        # Keep physical thickness if supplied (e.g., nels=4x4x0 with dimensions=10x10x2.5)
+        if isapprox(dims[dropped_axis], 0.0; atol=1e-12)
+            dims[dropped_axis] = 1.0
+        end
+        if nels[dropped_axis] == 0
+            nels[dropped_axis] = 1
+        end
 
         @info "Real 2D Mode activated for `$source_name` (triggered by $trigger_param). Dropped axis: $(axes_names[dropped_axis]). Kept axes: $(axes_names[kept[1]]), $(axes_names[kept[2]])."
-    elseif !get(geom, "is_2d", false)
-        # Only reset to 3D if it wasn't already marked as 2D by a previous pass
-        geom["is_2d"] = false
-        geom["dropped_axis"] = -1
-        geom["kept_axes"] = [1, 2, 3]
+    else
+        prev_trigger = get(geom, "_2d_trigger", "")
+        should_reset = !get(geom, "is_2d", false) ||
+            ("dimensions" in overridden_keys && "num_elements" in overridden_keys) ||
+            (prev_trigger == "dimensions" && "dimensions" in overridden_keys) ||
+            (prev_trigger == "num_elements" && "num_elements" in overridden_keys) ||
+            (prev_trigger == "" && !isempty(overridden_keys))
+        if should_reset
+            geom["is_2d"] = false
+            geom["dropped_axis"] = -1
+            geom["kept_axes"] = [1, 2, 3]
+            delete!(geom, "_2d_trigger")
+        end
     end
 end
 
@@ -531,25 +569,22 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
     data = xf["config"][:]
     size(data, 2) < 2 && return
     unknown = String[]
+    config_warnings = String[]
     seen_keys = Set{String}()
-    overwritable = Set{String}()
-    has_overwrite_col = size(data, 2) >= 4
     for row in axes(data, 1)
         key_cell = data[row, 1]
         val_cell = data[row, 2]
         if is_blank_cell(key_cell)
             continue
         end
+        if normalize_text(key_cell) in ("setting", "settings", "parameter", "key", "option", "name") &&
+           normalize_text(val_cell) in ("value", "val", "values")
+            continue
+        end
         canonical = lookup_alias(string(key_cell), CONFIG_KEY_ALIASES)
         if isnothing(canonical)
             push!(unknown, "config!A$row=`$(key_cell)`")
             continue
-        end
-        if has_overwrite_col && !is_blank_cell(data[row, 4])
-            try
-                parse_bool_like(data[row, 4]) && push!(overwritable, canonical)
-            catch
-            end
         end
         if is_blank_cell(val_cell)
             continue
@@ -558,7 +593,7 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
         if canonical in seen_keys
             msg = "CRITICAL WARNING config sheet row=$row: setting `$(string(key_cell))` (`$canonical`) is defined MORE THAN ONCE. The LATTER value (`$(string(val_cell))`) will be used and the earlier one is silently overwritten!"
             @warn msg
-            push!(unknown, msg)
+            push!(config_warnings, msg)
         end
         push!(seen_keys, canonical)
         try
@@ -568,17 +603,14 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
         end
     end
     config["_unknown_config_keys"] = unknown
-    config["_overwritable"] = overwritable
+    config["_config_warnings"] = config_warnings
     analyze_2d_geometry!(config["Model"]["Geometry"], "Global Config")
 
     # Validate optimization method
-    known_methods = Set(["ParticleSwarm", "NelderMead", "BlackBoxOptim", "Fminbox"])
-    method = config["Optimization"]["method"]
-    if !(method in known_methods)
-        error("Unknown optimization method `$method`. Known methods: $(join(sort(collect(known_methods)), ", ")).")
-    end
+    method = _normalize_optimization_method(config["Optimization"]["method"])
+    config["Optimization"]["method"] = method
 
-    # Info about potentially irrelevant method-specific parameters
+    # Info about potentially irrelevant explicitly supplied method-specific parameters
     method_params = Dict(
         "ParticleSwarm" => Set(["pop_size"]),
         "BlackBoxOptim" => Set(["pop_size"]),
@@ -588,7 +620,7 @@ function parse_config_sheet!(config::Dict{String,Any}, xf::XLSX.XLSXFile)
     all_method_params = Set(["pop_size"])
     relevant_params = get(method_params, method, Set())
     for param in all_method_params
-        if param ∉ relevant_params && haskey(config["Optimization"], param)
+        if param ∉ relevant_params && param in seen_keys
             @info "Parameter '$param' is not used by optimization method '$method' and will be ignored."
         end
     end
@@ -631,7 +663,23 @@ function parameter_header_map(data)
     return header_row, mapping, named_sets
 end
 
-function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, registry_key::String)
+function _is_parameter_sheet(data)
+    for row in axes(data, 1)
+        has_param = false
+        has_bound_or_init = false
+        for col in axes(data, 2)
+            cell_val = data[row, col]
+            is_blank_cell(cell_val) && continue
+            canonical = lookup_alias(string(cell_val), PARAMETER_HEADER_ALIASES)
+            canonical == "parameter" && (has_param = true)
+            canonical in ("min", "max", "start", "type") && (has_bound_or_init = true)
+        end
+        has_param && has_bound_or_init && return true
+    end
+    return false
+end
+
+function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, registry_key::Union{String,Nothing})
     data = xf[sheetname][:]
     header_row, header_map, named_set_cols = parameter_header_map(data)
     params = Dict{String,Any}()
@@ -639,18 +687,23 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
     available_named_sets = collect(keys(named_set_cols))
     config["_available_named_sets"] = available_named_sets
     unnecessary = String[]
-    known_params = MATERIAL_MODEL_REGISTRY[registry_key]["known_parameters"]
+    registry_entry = isnothing(registry_key) ? nothing : MATERIAL_MODEL_REGISTRY[registry_key]
+    known_params = isnothing(registry_entry) ? nothing : registry_entry["known_parameters"]
     next_id = 1
 
     # Pass 1: collect all row data and formulas before determining unnecessary params
     all_rows = Vector{Dict{String,Any}}()
     all_formulas = Dict{String,String}()
+    seen_param_names = Set{String}()
 
     for row in (header_row+1):lastindex(data, 1)
         param_cell = get(header_map, "parameter", 0) == 0 ? missing : data[row, header_map["parameter"]]
         is_blank_cell(param_cell) && continue
 
         name = strip(string(param_cell))
+        name in seen_param_names && error("Duplicate parameter `$name` found in material sheet `$sheetname` (row $row).")
+        push!(seen_param_names, name)
+
         row_type = haskey(header_map, "type") && !is_blank_cell(data[row, header_map["type"]]) ? lowercase(strip(string(data[row, header_map["type"]]))) : "default"
         if !(row_type in ("default", "fixed", "set by"))
             row_type = "default"
@@ -672,6 +725,11 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
         next_id = max(next_id + 1, row_id + 1)
 
         row_type == "set by" && isempty(formula) && error("Parameter `$name` is marked as `set by` but has no formula.")
+        if row_type == "fixed" && used_default_start
+            error("Fixed parameter `$name` requires an explicit `Initial value`.")
+        elseif row_type == "default" && used_default_start && (used_default_lower || used_default_upper)
+            error("Parameter `$name` has no `Initial value`; specify an `Initial value` or both `Lower bound` and `Upper bound`.")
+        end
 
         # Log when defaults are used (only for parameters being optimized)
         if row_type == "default"
@@ -684,6 +742,8 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
             if used_default_start
                 @info "Parameter `$name`: no initial value given, using average of bounds = $start"
             end
+            lower <= upper || error("Parameter `$name`: lower bound ($lower) exceeds upper bound ($upper).")
+            (lower <= start <= upper) || error("Parameter `$name`: initial value ($start) is outside bounds [$lower, $upper].")
         end
 
         active = row_type == "default"
@@ -725,14 +785,20 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
     # 2. It is NOT used in ANY formula (as a referenced parameter), AND
     # 3. It is NOT itself a "set by" parameter (those are always intentional)
     unnecessary = String[]
-    all_formula_text = join(values(all_formulas), " ")
-    for row_data in all_rows
-        name = row_data["name"]
-        if !(name in known_params) && row_data["type"] != "set by"
-            # Check if this parameter name appears in any formula
-            used_in_formula = occursin(Regex("\\b" * name * "\\b"), all_formula_text)
-            if !used_in_formula
-                push!(unnecessary, name)
+    referenced_in_formulas = Set{String}()
+    for f_str in values(all_formulas)
+        try
+            _extract_formula_symbols(Meta.parse(f_str), referenced_in_formulas)
+        catch
+        end
+    end
+    if !isnothing(registry_entry)
+        for row_data in all_rows
+            name = row_data["name"]
+            if !_is_known_material_param(name, registry_entry) && row_data["type"] != "set by"
+                if !(name in referenced_in_formulas)
+                    push!(unnecessary, name)
+                end
             end
         end
     end
@@ -743,7 +809,7 @@ function parse_material_sheet!(config::Dict{String,Any}, xf, sheetname::String, 
     config["_unnecessary_parameter_names"] = unnecessary
     config["_material_model_name"] = sheetname
     config["_material_registry_key"] = registry_key
-    config["_material_builder"] = MATERIAL_MODEL_REGISTRY[registry_key]["builder"]
+    config["_material_builder"] = isnothing(registry_key) ? nothing : MATERIAL_MODEL_REGISTRY[registry_key]["builder"]
     config["_material_known_parameters"] = known_params
 end
 
@@ -790,37 +856,61 @@ function default_workbook_config(filepath::String)
             "slope_error_factor" => 0.0,
             "penalty_value" => 1e9,
             "adaptive_timestep" => true,
-            "allow_lateral_contraction" => true,
+            "allow_lateral_contraction_x" => true,
+            "allow_lateral_contraction_y" => true,
+            "allow_lateral_contraction_z" => true,
             "boundary_handling" => "minimal_anchor",
-            "force_sign" => -1.0,
             "poisson_eps" => 1e-12,
         ),
         "Experiments" => Dict{String,Any}(),
     )
 end
 
-function load_workbook_config(filepath::String)
+function load_workbook_config(filepath::String; allow_custom_material::Bool=false)
     xf = XLSX.readxlsx(filepath)
     config = default_workbook_config(filepath)
     parse_config_sheet!(config, xf)
 
-    material_matches = supported_material_sheets(collect(XLSX.sheetnames(xf)))
-    isempty(material_matches) && error("No supported material-model sheet found in workbook `$filepath`.")
-    length(material_matches) > 1 && error("Multiple material-model sheets found: $(first.(material_matches)). Prefix unused sheets with `_` so they are ignored.")
-    parse_material_sheet!(config, xf, material_matches[1][1], material_matches[1][2])
+    sheetnames = collect(XLSX.sheetnames(xf))
+    material_matches = supported_material_sheets(sheetnames)
+    if isempty(material_matches) && allow_custom_material
+        custom_sheets = String[]
+        for s in sheetnames
+            startswith(s, "_") && continue
+            lowercase(s) == "config" && continue
+            _is_parameter_sheet(xf[s][:]) && push!(custom_sheets, s)
+        end
+        isempty(custom_sheets) && error("No material model sheet found in workbook `$filepath`.")
+        length(custom_sheets) > 1 && error("Multiple material model sheets found: $(custom_sheets). Prefix unused sheets with `_` so they are ignored.")
+        parse_material_sheet!(config, xf, custom_sheets[1], nothing)
+    else
+        isempty(material_matches) && error("No supported material-model sheet found in workbook `$filepath`.")
+        length(material_matches) > 1 && error("Multiple material-model sheets found: $(first.(material_matches)). Prefix unused sheets with `_` so they are ignored.")
+        parse_material_sheet!(config, xf, material_matches[1][1], material_matches[1][2])
+    end
 
     _compile_formulas!(config)
     return config
 end
 
-function load_config(filepath::String)
+function load_config(filepath::String; allow_custom_material::Bool=false)
     if endswith(lowercase(filepath), ".xlsx")
-        return load_workbook_config(filepath)
+        return load_workbook_config(filepath; allow_custom_material=allow_custom_material)
     end
 
     config = TOML.parsefile(filepath)
     config["_config_path"] = abspath(filepath)
     config["_config_format"] = "toml"
+    if haskey(config, "Optimization") && haskey(config["Optimization"], "method")
+        config["Optimization"]["method"] = _normalize_optimization_method(config["Optimization"]["method"])
+    end
+    if haskey(config, "Runtime") && haskey(config["Runtime"], "allow_lateral_contraction")
+        val = parse_bool_like(config["Runtime"]["allow_lateral_contraction"])
+        for ax in ("x", "y", "z")
+            key = "allow_lateral_contraction_$ax"
+            haskey(config["Runtime"], key) || (config["Runtime"][key] = val)
+        end
+    end
     analyze_2d_geometry!(get(get(config, "Model", Dict()), "Geometry", Dict{String,Any}()), "Global Config")
     if haskey(config, "Formulas")
         _compile_formulas!(config)
@@ -828,7 +918,7 @@ function load_config(filepath::String)
     return config
 end
 
-# Set-by formulas: arithmetic over other parameters only, parsed and interpreted (no eval, no invokelatest)
+# Formulas for `set by` parameters: arithmetic over other parameters only, parsed and interpreted (no eval, no invokelatest)
 const _FORMULA_ALLOWED_CALLS = Dict{Symbol,Function}(
     :+ => (+), :- => (-), :* => (*), :/ => (/), :^ => (^), :% => (%),
     :min => min, :max => max, :abs => abs, :sqrt => sqrt, :cbrt => cbrt,
@@ -836,6 +926,37 @@ const _FORMULA_ALLOWED_CALLS = Dict{Symbol,Function}(
     :sin => sin, :cos => cos, :tan => tan, :floor => floor, :ceil => ceil, :round => round,
 )
 const _FORMULA_CONSTANTS = Dict{Symbol,Float64}(:pi => Float64(pi), :π => Float64(pi))
+
+function _extract_formula_symbols(ex, syms::Set{String}=Set{String}())
+    if ex isa Symbol
+        haskey(_FORMULA_CONSTANTS, ex) || push!(syms, String(ex))
+    elseif ex isa Expr && ex.head === :call
+        for arg in @view ex.args[2:end]
+            _extract_formula_symbols(arg, syms)
+        end
+    end
+    return syms
+end
+
+function _validate_formula_ast(ex, valid_params::Union{AbstractSet{String},Nothing}, target::String)
+    if ex isa Real
+        return nothing
+    elseif ex isa Symbol
+        if !haskey(_FORMULA_CONSTANTS, ex) && !isnothing(valid_params) && !(String(ex) in valid_params)
+            error("Formula for `$target` references unknown parameter or constant `$ex`.")
+        end
+        return nothing
+    elseif ex isa Expr
+        ex.head === :call || error("Unsupported expression `$ex` in formula for `$target` (only arithmetic over parameters is allowed).")
+        op = ex.args[1]
+        (op isa Symbol && haskey(_FORMULA_ALLOWED_CALLS, op)) || error("Operator/function `$op` is not permitted in formula for `$target`.")
+        for a in @view ex.args[2:end]
+            _validate_formula_ast(a, valid_params, target)
+        end
+        return nothing
+    end
+    error("Unsupported expression token `$ex` in formula for `$target`.")
+end
 
 _safe_eval_formula(x::Real, params) = Float64(x)
 function _safe_eval_formula(sym::Symbol, params)
@@ -854,14 +975,67 @@ end
 function _compile_formulas!(config::Dict)
     parsed = Dict{String,Any}()
     formulas = get(config, "Formulas", Dict())
-    for (target, formula_str) in formulas
-        try
-            parsed[target] = Meta.parse(string(formula_str))
-        catch e
-            @warn "Failed to parse formula for $target. Error: $e"
+    valid_params = haskey(config, "Parameters") ? Set{String}(string.(keys(config["Parameters"]))) : nothing
+
+    param_rows = get(config, "_parameter_rows", Vector{Dict{String,Any}}())
+    row_rank = Dict{String,Int}()
+    for (idx, r) in enumerate(param_rows)
+        row_rank[string(r["name"])] = idx
+    end
+
+    deps = Dict{String,Set{String}}()
+    rdeps = Dict{String,Vector{String}}()
+    targets = collect(string.(keys(formulas)))
+    target_set = Set(targets)
+
+    for target in targets
+        formula_str = strip(string(formulas[target]))
+        isempty(formula_str) && error("Formula for `$target` is empty.")
+        ex = try
+            Meta.parse(formula_str)
+        catch err
+            error("Failed to parse formula for `$target` (`$formula_str`): $err")
+        end
+        _validate_formula_ast(ex, valid_params, target)
+        parsed[target] = ex
+
+        refs = _extract_formula_symbols(ex)
+        # Only dependencies on other `set by` formulas affect evaluation order
+        formula_deps = Set(s for s in refs if s in target_set)
+        if target in formula_deps
+            error("Circular dependency detected in `set by` formulas: `$target` references itself.")
+        end
+        deps[target] = formula_deps
+        for d in formula_deps
+            push!(get!(rdeps, d, String[]), target)
         end
     end
+
+    # Kahn's topological sort with deterministic Excel row-order tie-breaking
+    indegree = Dict(t => length(deps[t]) for t in targets)
+    ready = [t for t in targets if indegree[t] == 0]
+    sort!(ready; by=t -> (get(row_rank, t, typemax(Int)), t))
+
+    ordered = String[]
+    while !isempty(ready)
+        u = popfirst!(ready)
+        push!(ordered, u)
+        for v in get(rdeps, u, String[])
+            indegree[v] -= 1
+            if indegree[v] == 0
+                push!(ready, v)
+                sort!(ready; by=t -> (get(row_rank, t, typemax(Int)), t))
+            end
+        end
+    end
+
+    if length(ordered) != length(targets)
+        remaining = sort!([t for t in targets if indegree[t] > 0])
+        error("Circular dependency detected in `set by` formulas involving: $(join(remaining, ", ")).")
+    end
+
     config["_compiled_formulas"] = parsed
+    config["_formula_order"] = ordered
 end
 
 function get_optimization_bounds(config::Dict)
@@ -898,30 +1072,17 @@ function get_optimization_bounds(config::Dict)
 end
 
 function apply_formulas!(full_params::Dict{String,Float64}, config::Dict)
-    # Determine the strict order of formulas from top-down Excel rows
-    param_rows = get(config, "_parameter_rows", Vector{Dict{String,Any}}())
-    ordered_targets = [r["name"] for r in param_rows if r["type"] == "set by"]
-    targets_to_evaluate = isempty(ordered_targets) ? collect(keys(get(config, "Formulas", Dict()))) : ordered_targets
-
-    parsed = get(config, "_compiled_formulas", nothing)
     formulas = get(config, "Formulas", Dict())
-    for target in targets_to_evaluate
-        ex = if !isnothing(parsed) && haskey(parsed, target)
-            parsed[target]
-        elseif haskey(formulas, target)
-            try
-                Meta.parse(string(formulas[target]))
-            catch e
-                @warn "Failed to parse formula for $target. Error: $e"
-                continue
-            end
-        else
-            continue
-        end
-        try
-            full_params[target] = _safe_eval_formula(ex, full_params)
-        catch e
-            @warn "Failed to evaluate formula for $target. Error: $e"
-        end
+    isempty(formulas) && return
+
+    if !haskey(config, "_compiled_formulas") || !haskey(config, "_formula_order")
+        _compile_formulas!(config)
+    end
+
+    parsed = config["_compiled_formulas"]
+    order = config["_formula_order"]
+    for target in order
+        haskey(parsed, target) || continue
+        full_params[target] = _safe_eval_formula(parsed[target], full_params)
     end
 end
