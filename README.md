@@ -1,6 +1,6 @@
-# FerriteMaterialFitter
+# FerriteMaterialFitter.jl
 
-FerriteMaterialFitter identifies material parameters for [FerriteSolidMechanics.jl](https://github.com/LukasLaubert/FerriteSolidMechanics.jl) constitutive models from time series reference data using the Finite Element Method via [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl) or an optional single quadrature point solver for homogeneous normal and simple shear tests.
+FerriteMaterialFitter.jl identifies material parameters for [FerriteSolidMechanics.jl](https://github.com/LukasLaubert/FerriteSolidMechanics.jl) constitutive models from time series reference data using the Finite Element Method via [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl) or an optional single quadrature point solver for homogeneous normal and simple shear tests.
 [Optim.jl](https://github.com/JuliaNLSolvers/Optim.jl) or [BlackBoxOptim.jl](https://github.com/robertfeldt/BlackBoxOptim.jl) algorithms run the calibration.
 All user input is provided in a single `.xlsx` workbook containing the settings, material parameters, and reference data; simulation setup, optimization, and output export are handled automatically.
 

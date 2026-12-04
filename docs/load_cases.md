@@ -119,7 +119,7 @@ Headers follow `<Quantity>_<Direction>`:
 | Quantity token | Role as `INPUT` | Role as `TARGET` |
 |---|---|---|
 | `Disp` | Prescribed face displacement | Net loaded face displacement (or lateral contraction) |
-| `Strain` | Engineering axial strain ($\varepsilon = \Delta L / L_0$, applied as $\varepsilon L_0$) for normal directions (`X`, `Y`, `Z`); engineering shear strain ($\gamma = 2\varepsilon_{ij}$, applied as $\gamma L_0$) for shear directions (`XY`, `XZ`, `YZ`) | Volume-averaged engineering strain ($\mathrm{sym}(\nabla u)$): axial $\varepsilon$ for normal directions; engineering shear $\gamma = 2\varepsilon_{ij}$ for shear directions (exported VTU fields keep tensorial $\varepsilon_{ij}$) |
+| `Strain` | Engineering axial strain ($\varepsilon = \Delta L / L_0$, applied as $\varepsilon L_0$) for normal directions (`X`, `Y`, `Z`); engineering shear strain ($\gamma = 2\varepsilon_{ij}$, applied as $\gamma L_0$) for shear directions (`XY`, `XZ`, `YZ`) | Volume-averaged engineering strain ($`\mathrm{sym}(\nabla u)`$): axial $\varepsilon$ for normal directions; engineering shear $\gamma = 2\varepsilon_{ij}$ for shear directions (exported VTU fields keep tensorial $\varepsilon_{ij}$) |
 | `Force` | Total force applied to the loaded face | Reaction force on the loaded face |
 | `Stress` | True (Cauchy) stress (referenced to the deformed face area in finite strain) | True (Cauchy) stress averaged over the deformed volume |
 | `NominalStress` | Engineering (nominal / first Piola-Kirchhoff, PK1) stress referenced to initial area $A_0$ | Engineering (nominal / PK1) stress averaged over the reference volume |
@@ -148,14 +148,14 @@ If the final rows of all targets are excluded (`Factor = 0` or blank), the simul
 
 Each target's error $\epsilon$ combines the RMS-normalized simulation-to-reference value mismatch and a time derivative (slope) mismatch, scaled by `error_factor` ($w_{\text{err}}$):
 
-$$
+```math
 \epsilon = w_{\text{err}} \left[
-\frac{1}{N_{\text{val}}} \sum_{i} \left[ f_i \, \frac{y^{\text{sim}}(t_i) - y^{\text{ref}}(t_i)}{\operatorname{RMS}(y^{\text{ref}})} \right]^2
-+ w_{\text{slope}} \, \frac{1}{N_{\text{slope}}} \sum_{j} \left[ s_j \, \frac{\dot{y}^{\text{sim}}(t_j) - \dot{y}^{\text{ref}}(t_j)}{\operatorname{RMS}(\dot{y}^{\text{ref}})} \right]^2
+\frac{1}{N_{\text{val}}} \sum_{i} \left[ f_i \, \frac{y^{\text{sim}}(t_i) - y^{\text{ref}}(t_i)}{\mathrm{RMS}(y^{\text{ref}})} \right]^2
++ w_{\text{slope}} \, \frac{1}{N_{\text{slope}}} \sum_{j} \left[ s_j \, \frac{\dot{y}^{\text{sim}}(t_j) - \dot{y}^{\text{ref}}(t_j)}{\mathrm{RMS}(\dot{y}^{\text{ref}})} \right]^2
 \right]
-$$
+```
 
-where $y^{\text{sim}}$ and $y^{\text{ref}}$ are the simulated and reference target values evaluated at reference timestamps $t_i$ and $t_j$, $\dot{y} = \mathrm{d}y/\mathrm{d}t$ denotes their central difference time derivatives, $\operatorname{RMS}(\cdot)$ is the root mean square of the reference series (ignoring blank/`NaN` entries), $w_{\text{slope}}$ is `slope_error_factor`, and $f_i$ (`Factor`) and $s_j$ (`Slope factor`) are the individual weighting factors for each reference data row.
+where $y^{\text{sim}}$ and $y^{\text{ref}}$ are the simulated and reference target values evaluated at reference timestamps $t_i$ and $t_j$, $\dot{y} = \mathrm{d}y/\mathrm{d}t$ denotes their central difference time derivatives, $\mathrm{RMS}(\cdot)$ is the root mean square of the reference series (ignoring blank/`NaN` entries), $w_{\text{slope}}$ is `slope_error_factor`, and $f_i$ (`Factor`) and $s_j$ (`Slope factor`) are the individual weighting factors for each reference data row.
 The first sum averages over the $N_{\text{val}}$ reference rows with nonzero `Factor`, and the second averages over the $N_{\text{slope}}$ interior reference rows (excluding the first and last row, where a central difference is undefined) with nonzero `Slope factor`.
 
 Setting `Factor` ($f_i$; default = 1) and/or `Slope factor` ($s_j$; default = 0) is fully optional.
