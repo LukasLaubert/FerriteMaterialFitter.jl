@@ -11,6 +11,7 @@ authors:
     affiliation: "Friedrich-Alexander-Universität Erlangen-Nürnberg"
     orcid: "https://orcid.org/0009-0009-4524-2621"
 version: "0.1.0"
+doi: 10.5281/zenodo.24836082
 license: MIT
 repository-code: "https://github.com/LukasLaubert/FerriteMaterialFitter.jl"
 url: "https://github.com/LukasLaubert/FerriteMaterialFitter.jl"
